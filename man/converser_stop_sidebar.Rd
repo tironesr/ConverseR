@@ -2,9 +2,12 @@
 % Please edit documentation in R/addin_sidebar.R
 \name{converser_stop_sidebar}
 \alias{converser_stop_sidebar}
+\alias{converser_stop}
 \title{Stop the background ConverseR Sidebar server}
 \usage{
 converser_stop_sidebar()
+
+converser_stop()
 }
 \description{
 Stop the background ConverseR Sidebar server

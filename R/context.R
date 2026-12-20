@@ -506,6 +506,14 @@ fetch_env_context <- function(
   cache_context = FALSE,
   max_objects = get_converser_max_env_objects()
 ) {
+  entry_err <- snapshot_user_errmessage()
+  on.exit({
+    exit_err <- trimws(geterrmessage())
+    if (nzchar(exit_err) && !identical(exit_err, entry_err) && !identical(exit_err, converser_env[["last_real_errmessage"]])) {
+      converser_env[["last_internal_errmessage"]] <- exit_err
+    }
+  }, add = TRUE)
+
   obj_names <- ls(envir = env, all.names = FALSE)
   if (length(obj_names) == 0) {
     return(character(0))
@@ -892,15 +900,38 @@ describe_object.data.frame <- function(x, name = "data.frame") {
   )
 }
 
+safe_has_formula <- function(x) {
+  if (!is.object(x) || is.data.frame(x) || is.function(x) || is.environment(x)) {
+    return(FALSE)
+  }
+  if (inherits(x, c("gg", "ggplot", "ggplot2::ggplot", "S7_object", "ggproto", "factor", "ordered", "Date", "POSIXt", "difftime", "table", "htest", "dist", "ts", "mts", "formula", "terms", "call"))) {
+    return(FALSE)
+  }
+  if (is.list(x) && !isS4(x)) {
+    if (!is.null(x[["terms"]]) || !is.null(attr(x, "terms")) || inherits(x[["formula"]], "formula")) {
+      return(TRUE)
+    }
+    if (!is.null(x[["call"]]) && is.call(x[["call"]]) && !is.null(x[["call"]][["formula"]])) {
+      return(TRUE)
+    }
+  }
+  classes <- setdiff(class(x), c("default", "list", "character", "numeric", "integer", "logical", "matrix", "array"))
+  has_s3_method <- any(vapply(
+    classes,
+    function(cls) !is.null(tryCatch(utils::getS3method("formula", cls, optional = TRUE), error = function(e) NULL)),
+    logical(1)
+  ))
+  if (!has_s3_method) {
+    return(FALSE)
+  }
+  !is.null(tryCatch(stats::formula(x), error = function(e) NULL))
+}
+
 is_model_like <- function(x) {
   if (inherits(x, c("lm", "glm", "fixest", "merMod", "lmerMod", "glmerMod", "coxph", "lavaan", "nls", "gam", "polr", "multinom", "rq", "svyglm"))) {
     return(TRUE)
   }
-  if (!is.data.frame(x) && !is.function(x) && (!is.list(x) || !identical(class(x), "list"))) {
-    has_fml <- !is.null(tryCatch(stats::formula(x), error = function(e) NULL))
-    if (has_fml) return(TRUE)
-  }
-  FALSE
+  safe_has_formula(x)
 }
 
 #' Shared helper to format statistical models (`lm`, `glm`, `fixest`, `merMod`, `coxph`, `lavaan`, etc.)
@@ -1057,8 +1088,8 @@ describe_object.function <- function(x, name = "fn") {
 #' @export
 describe_object.default <- function(x, name = "object") {
   # If x is a statistical model object that has a formula or broom::tidy method, summarize it as a model
-  if (!is.list(x) || !identical(class(x), "list")) {
-    has_fml <- !is.null(tryCatch(stats::formula(x), error = function(e) NULL))
+  if (is.object(x) && (!is.list(x) || !identical(class(x), "list"))) {
+    has_fml <- safe_has_formula(x)
     if (has_fml && requireNamespace("broom", quietly = TRUE)) {
       tidy_try <- tryCatch(broom::tidy(x), error = function(e) NULL)
       if (!is.null(tidy_try) && is.data.frame(tidy_try) && nrow(tidy_try) > 0) {

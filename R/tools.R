@@ -251,6 +251,206 @@ extract_call_from_errmsg <- function(err_msg) {
   NULL
 }
 
+is_internal_noise_errmessage <- function(msg) {
+  if (is.null(msg) || !nzchar(trimws(msg))) return(TRUE)
+  m <- trimws(msg)
+  if (grepl("Can't show last error because no error was recorded", m, fixed = TRUE)) return(TRUE)
+  if (grepl("should not be called with handlers on the stack", m, fixed = TRUE)) return(TRUE)
+  internal_last <- converser_env[["last_internal_errmessage"]]
+  if (!is.null(internal_last) && nzchar(internal_last) && identical(m, internal_last)) return(TRUE)
+  FALSE
+}
+
+snapshot_user_errmessage <- function() {
+  raw_err <- trimws(geterrmessage())
+  if (!is_internal_noise_errmessage(raw_err)) {
+    if (!identical(raw_err, converser_env[["last_real_errmessage"]])) {
+      converser_env[["last_real_errmessage"]] <- raw_err
+      if (!identical(raw_err, converser_env[["last_error_code_errmessage"]])) {
+        converser_env[["last_error_code"]] <- NULL
+        converser_env[["last_error_code_errmessage"]] <- NULL
+      }
+    }
+  }
+  raw_err
+}
+
+record_internal_errmessage <- function(entry_err = "") {
+  exit_err <- trimws(geterrmessage())
+  if (nzchar(exit_err) && !identical(exit_err, entry_err) && !identical(exit_err, converser_env[["last_real_errmessage"]])) {
+    converser_env[["last_internal_errmessage"]] <- exit_err
+  }
+  invisible(NULL)
+}
+
+normalize_err_text <- function(x) {
+  if (is.null(x) || length(x) == 0L) return("")
+  s <- paste(x, collapse = "\n")
+  if (requireNamespace("cli", quietly = TRUE)) {
+    s <- tryCatch(cli::ansi_strip(s), error = function(e) s)
+  } else {
+    s <- gsub("\033\\[[0-9;]*[a-zA-Z]", "", s)
+  }
+  s <- gsub("[`'\"\u2018\u2019\u201c\u201d]", "", s)
+  s <- gsub("\\s+", " ", trimws(s))
+  tolower(s)
+}
+
+is_rlang_error_current <- function(rlang_err, err_msg) {
+  if (is.null(rlang_err)) return(FALSE)
+  if (is.null(err_msg) || !nzchar(trimws(err_msg))) return(TRUE)
+
+  clean_err <- err_msg
+  clean_err <- sub("(?s)\\nCalls:.*$", "", clean_err, perl = TRUE)
+  clean_err <- sub("(?s)\\nRun `rlang::last_trace\\(\\)`.*$", "", clean_err, perl = TRUE)
+  body_err <- sub("(?s)^\\s*Error(?:\\s+in\\s+.*?)?\\s*:\\s*", "", clean_err, perl = TRUE)
+
+  norm_body <- normalize_err_text(body_err)
+  norm_full <- normalize_err_text(clean_err)
+  if (!nzchar(norm_body)) return(TRUE)
+
+  cnd_msg <- tryCatch(conditionMessage(rlang_err), error = function(e) "")
+  parent_msg <- tryCatch(
+    if (!is.null(rlang_err$parent)) conditionMessage(rlang_err$parent) else "",
+    error = function(e) ""
+  )
+  printed_msg <- tryCatch(
+    paste(utils::capture.output(print(rlang_err)), collapse = "\n"),
+    error = function(e) ""
+  )
+
+  norm_rlang <- normalize_err_text(c(cnd_msg, parent_msg, printed_msg))
+  if (!nzchar(norm_rlang)) return(FALSE)
+
+  if (grepl(norm_body, norm_rlang, fixed = TRUE)) return(TRUE)
+
+  rlang_lines <- unlist(strsplit(paste(c(cnd_msg, parent_msg), collapse = "\n"), "\r?\n"))
+  rlang_lines <- trimws(gsub("^[!i*xv\u2139\u2716!]+\\s*", "", rlang_lines))
+  rlang_lines <- rlang_lines[nchar(rlang_lines) >= 6L]
+  for (ln in rlang_lines) {
+    norm_ln <- normalize_err_text(ln)
+    if (nchar(norm_ln) >= 6L && grepl(norm_ln, norm_full, fixed = TRUE)) {
+      return(TRUE)
+    }
+  }
+
+  FALSE
+}
+
+peek_current_rlang_error <- function(err_msg = "") {
+  rlang_err <- tryCatch(
+    {
+      peek_fn <- getFromNamespace("peek_last_error", "rlang")
+      peek_fn()
+    },
+    error = function(e) NULL
+  )
+  if (is.null(rlang_err)) return(NULL)
+  if (!is_rlang_error_current(rlang_err, err_msg)) {
+    return(NULL)
+  }
+  rlang_err
+}
+
+is_generic_error_fn <- function(fn_name) {
+  if (is.null(fn_name) || !nzchar(trimws(fn_name))) return(TRUE)
+  clean_fn <- sub("^.*::+", "", trimws(fn_name))
+  clean_fn %in% c(
+    "eval", "print", "stop", "try", "tryCatch", "tryCatchList", "tryCatchOne",
+    "doTryCatch", "withCallingHandlers", "withVisible", "source", "FUN",
+    "do.call", "cli_abort", "abort", ".handleSimpleError", "signalCondition",
+    "signal_abort", "eval_tidy", "try_fetch"
+  )
+}
+
+extract_error_tokens <- function(err_msg) {
+  if (is.null(err_msg) || !nzchar(err_msg)) return(character(0))
+  # Strip trailing Calls: line before extracting quoted tokens
+  msg_main <- sub("(?s)\\nCalls:.*$", "", err_msg, perl = TRUE)
+  quoted <- regmatches(msg_main, gregexpr("['\"`][a-zA-Z.][a-zA-Z0-9_.]*['\"`]", msg_main))[[1]]
+  if (length(quoted) == 0L) return(character(0))
+  clean <- unique(gsub("['\"`]", "", quoted))
+  stopwords <- c(
+    "r", "x", "y", "z", "n", "in", "fn", "error", "none", "null", "true", "false",
+    "na", "data", "env", "predvars", "expr", "value", "object", "call"
+  )
+  clean[nchar(clean) >= 2L & !(tolower(clean) %in% stopwords)]
+}
+
+matches_err_code <- function(code_str, err_msg = "", err_call = NULL, rlang_call = NULL) {
+  if (is.null(code_str) || !nzchar(trimws(code_str))) return(FALSE)
+
+  check_call_match <- function(call_str) {
+    if (is.null(call_str) || !nzchar(trimws(call_str))) return(FALSE)
+    if (grepl(call_str, code_str, fixed = TRUE)) return(TRUE)
+    fn_name <- trimws(sub("\\(.*$", "", call_str))
+    if (nzchar(fn_name) && !is_generic_error_fn(fn_name)) {
+      short_fn <- sub("^.*::+", "", fn_name)
+      if (grepl("^[a-zA-Z0-9_.]+$", short_fn)) {
+        if (tryCatch(grepl(paste0("\\b", gsub("\\.", "\\\\.", short_fn), "\\b"), code_str), error = function(e) FALSE)) {
+          return(TRUE)
+        }
+      }
+      if (grepl(fn_name, code_str, fixed = TRUE)) return(TRUE)
+    }
+    FALSE
+  }
+
+  if (check_call_match(err_call)) return(TRUE)
+  if (check_call_match(rlang_call)) return(TRUE)
+
+  tokens <- extract_error_tokens(err_msg)
+  if (length(tokens) > 0L) {
+    for (tok in tokens) {
+      pat <- paste0("(^|[^a-zA-Z0-9_.])", gsub("\\.", "\\\\.", tok), "($|[^a-zA-Z0-9_.])")
+      if (tryCatch(grepl(pat, code_str, perl = TRUE), error = function(e) FALSE)) {
+        return(TRUE)
+      }
+    }
+  }
+
+  FALSE
+}
+
+has_specific_error_clues <- function(err_msg = "", err_call = NULL, rlang_call = NULL) {
+  if (!is.null(err_call) && nzchar(trimws(err_call))) {
+    fn_name <- trimws(sub("\\(.*$", "", err_call))
+    if (!is_generic_error_fn(fn_name)) return(TRUE)
+  }
+  if (!is.null(rlang_call) && nzchar(trimws(rlang_call))) {
+    fn_name <- trimws(sub("\\(.*$", "", rlang_call))
+    if (!is_generic_error_fn(fn_name)) return(TRUE)
+  }
+  if (length(extract_error_tokens(err_msg)) > 0L) {
+    return(TRUE)
+  }
+  last_err_cmd <- converser_env[["last_error_code"]]
+  if (!is.null(last_err_cmd) && nzchar(trimws(last_err_cmd))) {
+    return(TRUE)
+  }
+  FALSE
+}
+
+find_matching_statement_in_script <- function(contents, err_msg = "", err_call = NULL, rlang_call = NULL) {
+  if (is.null(contents) || length(contents) == 0L) return(NULL)
+  for (i in seq_along(contents)) {
+    ln <- trimws(contents[i])
+    if (!nzchar(ln) || grepl("^#", ln) || grepl("^```", ln)) next
+    if (matches_err_code(ln, err_msg = err_msg, err_call = err_call, rlang_call = rlang_call)) {
+      # Walk forward to end of multiline statement if line ends with operator/pipe/comma/open-paren
+      end_i <- i
+      while (end_i < length(contents) && grepl("(\\+|\\|>|%>%|,|\\(|<-|=)\\s*$", trimws(contents[end_i]))) {
+        end_i <- end_i + 1L
+      }
+      stmt <- find_expression_ending_at(contents, end_i)
+      if (!is.null(stmt) && nzchar(trimws(stmt$code))) {
+        return(stmt)
+      }
+    }
+  }
+  NULL
+}
+
 #' Extract the code line or statement that caused the most recent error
 #' @param context Editor context from RStudio.
 #' @param err_msg Error message string from `geterrmessage()`.
@@ -258,6 +458,10 @@ extract_call_from_errmsg <- function(err_msg) {
 #' @keywords internal
 extract_failing_code <- function(context = NULL, err_msg = "", rlang_err = NULL) {
   err_msg <- trimws(err_msg %||% "")
+  if (!is.null(rlang_err) && !is_rlang_error_current(rlang_err, err_msg)) {
+    rlang_err <- NULL
+  }
+
   err_call <- extract_call_from_errmsg(err_msg)
 
   rlang_call <- NULL
@@ -299,37 +503,7 @@ extract_failing_code <- function(context = NULL, err_msg = "", rlang_err = NULL)
 
       matches_err <- function(cand) {
         if (is.null(cand) || !nzchar(cand$code)) return(FALSE)
-        if (!is.null(err_call)) {
-          if (grepl(err_call, cand$code, fixed = TRUE)) return(TRUE)
-          fn_name <- sub("\\(.*$", "", err_call)
-          if (nzchar(fn_name)) {
-            if (grepl("^[a-zA-Z0-9_.]+$", fn_name)) {
-              if (tryCatch(grepl(paste0("\\b", fn_name, "\\b"), cand$code), error = function(e) FALSE)) return(TRUE)
-            }
-            if (grepl(fn_name, cand$code, fixed = TRUE)) return(TRUE)
-          }
-        }
-        if (!is.null(rlang_call)) {
-          if (grepl(rlang_call, cand$code, fixed = TRUE)) return(TRUE)
-          fn_name <- sub("\\(.*$", "", rlang_call)
-          if (nzchar(fn_name)) {
-            if (grepl("^[a-zA-Z0-9_.]+$", fn_name)) {
-              if (tryCatch(grepl(paste0("\\b", fn_name, "\\b"), cand$code), error = function(e) FALSE)) return(TRUE)
-            }
-            if (grepl(fn_name, cand$code, fixed = TRUE)) return(TRUE)
-          }
-        }
-        if (nzchar(err_msg)) {
-          quoted_tokens <- regmatches(err_msg, gregexpr("['\"][a-zA-Z0-9_.]+['\"]", err_msg))[[1]]
-          if (length(quoted_tokens) > 0L) {
-            clean_tokens <- gsub("['\"]", "", quoted_tokens)
-            clean_tokens <- clean_tokens[nchar(clean_tokens) > 1L]
-            for (tok in clean_tokens) {
-              if (grepl(paste0("\\b", tok, "\\b"), cand$code)) return(TRUE)
-            }
-          }
-        }
-        FALSE
+        matches_err_code(cand$code, err_msg = err_msg, err_call = err_call, rlang_call = rlang_call)
       }
 
       chosen <- NULL
@@ -337,11 +511,24 @@ extract_failing_code <- function(context = NULL, err_msg = "", rlang_err = NULL)
         chosen <- cand_a
       } else if (!is.null(cand_b) && matches_err(cand_b)) {
         chosen <- cand_b
-      } else if (!is.null(cand_a) && nzchar(trimws(cand_a$code))) {
-        # Default to cursor_row - 1 because Ctrl+Enter advances cursor in RStudio
-        chosen <- cand_a
-      } else if (!is.null(cand_b) && nzchar(trimws(cand_b$code))) {
-        chosen <- cand_b
+      } else if (!has_specific_error_clues(err_msg = err_msg, err_call = err_call, rlang_call = rlang_call)) {
+        # Only default to cursor position when the error carries no specific conflicting function/token/console clues
+        if (!is.null(cand_a) && nzchar(trimws(cand_a$code))) {
+          chosen <- cand_a
+        } else if (!is.null(cand_b) && nzchar(trimws(cand_b$code))) {
+          chosen <- cand_b
+        }
+      } else {
+        # If there is no console error command recorded, check if another statement in the script matches the error
+        last_err_cmd <- tryCatch(converser_env[["last_error_code"]], error = function(e) NULL)
+        if (is.null(last_err_cmd) || !nzchar(trimws(last_err_cmd))) {
+          chosen <- find_matching_statement_in_script(
+            contents,
+            err_msg = err_msg,
+            err_call = err_call,
+            rlang_call = rlang_call
+          )
+        }
       }
 
       if (!is.null(chosen)) {
@@ -358,18 +545,22 @@ extract_failing_code <- function(context = NULL, err_msg = "", rlang_err = NULL)
   # Tier 3: Console expressions & error calls
   last_err_cmd <- tryCatch(converser_env[["last_error_code"]], error = function(e) NULL)
   if (!is.null(last_err_cmd) && nzchar(trimws(last_err_cmd))) {
-    return(list(code = trimws(last_err_cmd), source = "R Console", line_start = NA_integer_, line_end = NA_integer_))
+    cmd_errmsg <- converser_env[["last_error_code_errmessage"]]
+    if (is.null(cmd_errmsg) || !nzchar(err_msg) || identical(trimws(cmd_errmsg), err_msg) ||
+        matches_err_code(last_err_cmd, err_msg = err_msg, err_call = err_call, rlang_call = rlang_call)) {
+      return(list(code = trimws(last_err_cmd), source = "R Console", line_start = NA_integer_, line_end = NA_integer_))
+    }
   }
 
   last_console <- tryCatch(converser_env[["last_console_code"]], error = function(e) NULL)
   if (!is.null(last_console) && nzchar(trimws(last_console))) {
-    if (!is.null(err_call)) {
-      fn_name <- sub("\\(.*$", "", err_call)
-      if (grepl(err_call, last_console, fixed = TRUE) ||
-          (nzchar(fn_name) && grepl(fn_name, last_console, fixed = TRUE))) {
-        return(list(code = trimws(last_console), source = "R Console", line_start = NA_integer_, line_end = NA_integer_))
-      }
+    if (matches_err_code(last_console, err_msg = err_msg, err_call = err_call, rlang_call = rlang_call)) {
+      return(list(code = trimws(last_console), source = "R Console", line_start = NA_integer_, line_end = NA_integer_))
     }
+  }
+
+  if (!is.null(err_call) && nzchar(trimws(err_call)) && !is_generic_error_fn(sub("\\(.*$", "", err_call))) {
+    return(list(code = trimws(err_call), source = "Failed Call", line_start = NA_integer_, line_end = NA_integer_))
   }
 
   if (!is.null(rlang_call) && nzchar(trimws(rlang_call))) {
@@ -380,10 +571,6 @@ extract_failing_code <- function(context = NULL, err_msg = "", rlang_err = NULL)
     return(list(code = trimws(err_call), source = "Failed Call", line_start = NA_integer_, line_end = NA_integer_))
   }
 
-  if (!is.null(last_console) && nzchar(trimws(last_console))) {
-    return(list(code = trimws(last_console), source = "R Console", line_start = NA_integer_, line_end = NA_integer_))
-  }
-
   NULL
 }
 
@@ -391,26 +578,21 @@ extract_failing_code <- function(context = NULL, err_msg = "", rlang_err = NULL)
 #' @param context Optional editor context (as returned by `get_safe_editor_context()`).
 #' @keywords internal
 capture_error_context <- function(context = NULL) {
+  snapshot_user_errmessage()
+
   if (is.null(context)) {
     context <- get_safe_editor_context()
   }
 
-  raw_err <- trimws(geterrmessage())
-
-  # Guard: calling `rlang::last_error()` when no rlang error has occurred
-  # throws an internal error that overwrites R's `geterrmessage()` buffer with
-  # "Can't show last error because no error was recorded yet".
-  # Preserve any genuine base-R error message in `converser_env` before checking rlang!
-  if (nzchar(raw_err) && !grepl("Can't show last error because no error was recorded", raw_err, fixed = TRUE)) {
-    converser_env[["last_real_errmessage"]] <- raw_err
-  }
-
   err_msg <- converser_env[["last_real_errmessage"]] %||% ""
-  if (grepl("Can't show last error because no error was recorded", err_msg, fixed = TRUE)) {
+  if (is_internal_noise_errmessage(err_msg)) {
     err_msg <- ""
   }
 
-  rlang_err <- tryCatch(rlang::last_error(), error = function(e) NULL)
+  # Only include rlang_err if it actually corresponds to the most recent error
+  # (prevents stale ggplot2/tidyverse rlang::last_error() objects from earlier in
+  # the session from overriding newer base-R console errors!)
+  rlang_err <- peek_current_rlang_error(err_msg)
 
   if (!nzchar(err_msg) && is.null(rlang_err) && is.null(converser_env[["last_error_code"]])) {
     return("No recent R error recorded in this session.")

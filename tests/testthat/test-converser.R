@@ -129,16 +129,30 @@ test_that("sanitize_llm_output strips all reasoning tags, thought blocks, and co
   expect_equal(trimws(sanitize_llm_output(raw_stream_fence, ext = "r", strip_fences = TRUE)), "p + geom_smooth()")
 })
 
-test_that("converser_use_openrouter passes exclude = TRUE for reasoning suppression", {
+test_that("converser_use_openrouter passes exclude = TRUE for reasoning suppression and preserves effort in settings", {
   opt1 <- converser_use_openrouter(api_key = "test_key", model = "deepseek/deepseek-v4.1-flash", reasoning_effort = "low", persist = FALSE)
   prov1 <- opt1$get_provider()
   expect_equal(prov1@extra_args$reasoning$effort, "low")
   expect_true(isTRUE(prov1@extra_args$reasoning$exclude))
+  expect_equal(ConverseR:::inspect_current_settings()$reasoning_effort, "low")
+
+  opt_med <- converser_use_openrouter(api_key = "test_key", model = "deepseek/deepseek-v4.1-flash", reasoning_effort = "medium", persist = FALSE)
+  expect_equal(ConverseR:::inspect_current_settings()$reasoning_effort, "medium")
 
   opt2 <- converser_use_openrouter(api_key = "test_key", model = "deepseek/deepseek-v4.1-flash", reasoning_effort = "none", persist = FALSE)
   prov2 <- opt2$get_provider()
   expect_equal(prov2@extra_args$reasoning$effort, "none")
   expect_true(isTRUE(prov2@extra_args$reasoning$exclude))
+  expect_equal(ConverseR:::inspect_current_settings()$reasoning_effort, "none")
+
+  # If a model rejects effort = "none", strip_reasoning_from_chat upgrades it to effort = "low", exclude = TRUE in place
+  ConverseR:::strip_reasoning_from_chat(opt2)
+  expect_equal(opt2$get_provider()@extra_args$reasoning$effort, "low")
+  expect_true(isTRUE(opt2$get_provider()@extra_args$reasoning$exclude))
+
+  # If it fails again, strip_reasoning_from_chat removes reasoning completely in place
+  ConverseR:::strip_reasoning_from_chat(opt2)
+  expect_null(opt2$get_provider()@extra_args$reasoning)
 })
 
 test_that("extract_code_from_markdown and render_code_diff_html work accurately", {
@@ -309,8 +323,9 @@ test_that("open_nonblocking_diff_review and api_post_chat isolate auto_open_diff
   expect_true(isTRUE(ui_history2[[length(ui_history2)]]$auto_open_diff))
 
   # 3. Simulate asking a question in sidebar via api_post_chat clears all legacy auto_open_diff flags
+  on.exit(ConverseR:::api_post_cancel_chat(), add = TRUE)
   res_chat <- ConverseR:::api_post_chat(list(prompt = "How does this code work?"))
-  # Note: chat response will succeed or return error message, but history is updated
+  # Note: chat response may be an async promise or error list, and history is updated immediately
   msgs <- ConverseR:::converser_env[["chat_history_ui"]]
   # All older turns should have auto_open_diff NULL
   prior_flags <- unlist(lapply(msgs[seq_len(length(msgs) - 1L)], function(m) m$auto_open_diff))
@@ -963,6 +978,266 @@ test_that("Fix Error accurately identifies failing line of code, line number, an
   expect_true(grepl("\\[Error Diagnosis Request\\]", turn_err))
   expect_true(grepl("Line 2 of analysis.R", turn_err, fixed = TRUE))
   expect_true(grepl("fit <- lm(mpg ~ nonexistent, data = data)", turn_err, fixed = TRUE))
+
+  # 9. Stale rlang::last_error() (e.g. geom_errorbar()) and parked editor cursor do NOT override a newer console error
+  if (requireNamespace("ggplot2", quietly = TRUE)) {
+    grDevices::pdf(NULL)
+    on.exit(tryCatch(grDevices::dev.off(), error = function(e) NULL), add = TRUE)
+    tryCatch(
+      withCallingHandlers(
+        print(ggplot2::ggplot(mtcars, ggplot2::aes(wt, mpg)) + ggplot2::geom_errorbar()),
+        error = rlang::entrace
+      ),
+      error = function(e) NULL
+    )
+  }
+
+  # Simulate user subsequently triggering a new error in the console while cursor is parked below geom_errorbar()
+  try(lm(mpg ~ missing_console_var_xyz, data = mtcars), silent = TRUE)
+
+  ctx_parked_errorbar <- structure(
+    list(
+      path = "plots.R",
+      contents = c(
+        "library(ggplot2)",
+        "ggplot(mtcars, aes(wt, mpg)) +",
+        "  geom_point() +",
+        "  geom_errorbar()",
+        ""
+      ),
+      selection = list(list(
+        text = "",
+        range = list(start = list(row = 5L, column = 1L), end = list(row = 5L, column = 1L))
+      ))
+    ),
+    class = "document_context"
+  )
+
+  # Also simulate fetch_env_context() and /api/selection polling in between
+  test_plot_env <- rlang::new_environment(list(
+    my_vec = 1:10,
+    my_fac = factor(c("a", "b"))
+  ))
+  invisible(ConverseR:::fetch_env_context("", "check env", env = test_plot_env, include_all = TRUE))
+  invisible(ConverseR:::handle_sidebar_http_request(list(PATH_INFO = "/api/selection", REQUEST_METHOD = "GET")))
+
+  fresh_err_ctx <- ConverseR:::capture_error_context(context = ctx_parked_errorbar)
+  expect_true(grepl("missing_console_var_xyz", fresh_err_ctx, fixed = TRUE))
+  expect_false(grepl("geom_errorbar", fresh_err_ctx, fixed = TRUE))
+  expect_false(grepl("invalid formula", fresh_err_ctx, fixed = TRUE))
+})
+
+test_that("converser_check_update accurately detects updates, caches results, and responds to /api/check_update", {
+  # Clean test state
+  converser_env[["update_check_info"]] <- NULL
+
+  # Test normal update check
+  res <- converser_check_update(force = TRUE)
+  expect_true(is.list(res))
+  expect_true(isTRUE(res$ok))
+  expect_true(is.logical(res$update_available))
+  expect_true(nzchar(res$current_version))
+  expect_true(nzchar(res$latest_version))
+  expect_true(grepl("ConverseR", res$install_cmd, fixed = TRUE))
+  expect_true(grepl("github.com", res$repo_url, fixed = TRUE))
+
+  # Test caching behavior: second call within 24h returns cached object
+  res_cached <- converser_check_update(force = FALSE)
+  expect_identical(res$checked_at, res_cached$checked_at)
+
+  # Test update_available is TRUE when remote version is newer
+  fake_newer <- list(
+    ok = TRUE,
+    update_available = TRUE,
+    current_version = "0.4.0",
+    latest_version = "0.5.0",
+    install_cmd = 'remotes::install_github("tironesr/ConverseR")',
+    repo_url = "https://github.com/tironesr/ConverseR",
+    checked_at = Sys.time()
+  )
+  converser_env[["update_check_info"]] <- fake_newer
+  check_cached_newer <- converser_check_update(force = FALSE)
+  expect_true(isTRUE(check_cached_newer$update_available))
+  expect_identical(check_cached_newer$latest_version, "0.5.0")
+
+  # Test HTTP router /api/check_update endpoint
+  req_body <- jsonlite::toJSON(list(force = FALSE), auto_unbox = TRUE)
+  rook_in <- list(read_lines = function() req_body)
+  req <- list(
+    PATH_INFO = "/api/check_update",
+    REQUEST_METHOD = "POST",
+    rook.input = rook_in
+  )
+  resp <- handle_sidebar_http_request(req)
+  expect_identical(resp$status, 200L)
+  parsed <- jsonlite::fromJSON(resp$body)
+  expect_true(parsed$ok)
+  expect_true(parsed$update_available)
+  expect_identical(parsed$latest_version, "0.5.0")
+
+  # Clean up test state
+  converser_env[["update_check_info"]] <- NULL
+})
+
+test_that("classify_chat_retry_strategy fails fast on auth/rate-limit/timeout/5xx and targets only recoverable parameter errors", {
+  expect_null(classify_chat_retry_strategy("HTTP 401 Unauthorized: Invalid API key"))
+  expect_null(classify_chat_retry_strategy("HTTP 403 Forbidden"))
+  expect_null(classify_chat_retry_strategy("HTTP 429 Too Many Requests: rate limit exceeded"))
+  expect_null(classify_chat_retry_strategy("Operation timed out after 30000 milliseconds"))
+  expect_null(classify_chat_retry_strategy("HTTP 502 Bad Gateway"))
+  expect_null(classify_chat_retry_strategy("Could not resolve host: openrouter.ai"))
+  expect_null(classify_chat_retry_strategy("Some unrelated unknown failure"))
+
+  expect_identical(classify_chat_retry_strategy("HTTP 400: model does not support reasoning effort"), "reasoning")
+  expect_identical(classify_chat_retry_strategy("HTTP 400: tools are not supported by this model"), "reasoning_no_tools")
+  expect_identical(classify_chat_retry_strategy("HTTP 400: image input unsupported", has_plot = TRUE), "vision")
+})
+
+test_that("sidebar /api/chat runs asynchronously via promises without blocking the event loop and supports /api/cancel_chat", {
+  old_active <- converser_env[["active_chat"]]
+  old_hist <- converser_env[["chat_history_ui"]]
+  on.exit({
+    api_post_cancel_chat()
+    converser_env[["active_chat"]] <- old_active
+    converser_env[["chat_history_ui"]] <- old_hist
+  }, add = TRUE)
+
+  api_post_cancel_chat()
+  converser_env[["chat_history_ui"]] <- list()
+
+  # Mock Chat object whose chat_async resolves on later::later() after 0.15s
+  make_mock_chat <- function(reply_text = "Async hello from mock!", delay = 0.15, fail_msg = NULL) {
+    sys_p <- ""
+    turns_list <- list()
+    obj <- list(
+      set_system_prompt = function(p) { sys_p <<- p; invisible(NULL) },
+      get_system_prompt = function() sys_p,
+      get_turns = function() turns_list,
+      set_turns = function(t) { turns_list <<- t; invisible(NULL) },
+      get_model = function() "mock/model",
+      clone = function() make_mock_chat(reply_text = reply_text, delay = delay, fail_msg = fail_msg),
+      chat_async = function(..., tool_mode = "sequential") {
+        promises::promise(function(resolve, reject) {
+          later::later(function() {
+            if (!is.null(fail_msg)) {
+              reject(simpleError(fail_msg))
+            } else {
+              resolve(reply_text)
+            }
+          }, delay = delay)
+        })
+      }
+    )
+    class(obj) <- "Chat"
+    obj
+  }
+
+  converser_env[["active_chat"]] <- make_mock_chat("Async reply works!", delay = 0.6)
+
+  req_body <- jsonlite::toJSON(list(prompt = "Test non-blocking async"), auto_unbox = TRUE)
+  req <- list(
+    PATH_INFO = "/api/chat",
+    REQUEST_METHOD = "POST",
+    rook.input = list(read_lines = function() req_body)
+  )
+
+  # 1. Dispatch returns a promise immediately without waiting for the 0.6s async delay
+  t_start <- Sys.time()
+  p_resp <- handle_sidebar_http_request(req)
+  elapsed_dispatch <- as.numeric(difftime(Sys.time(), t_start, units = "secs"))
+  expect_true(promises::is.promising(p_resp))
+  expect_lt(elapsed_dispatch, 0.45)
+  expect_true(isTRUE(converser_env[["chat_in_flight"]]))
+
+  # 2. Overlapping /api/chat while in flight is cleanly rejected without queuing
+  resp_dup <- handle_sidebar_http_request(req)
+  expect_false(promises::is.promising(resp_dup))
+  parsed_dup <- jsonlite::fromJSON(resp_dup$body)
+  expect_false(parsed_dup$ok)
+  expect_true(grepl("already in progress", parsed_dup$error, fixed = TRUE))
+
+  # 3. Other HTTP endpoints (e.g. /api/state) remain completely responsive while chat is pending!
+  resp_state <- handle_sidebar_http_request(list(PATH_INFO = "/api/state", REQUEST_METHOD = "GET"))
+  expect_identical(resp_state$status, 200L)
+
+  # 4. Await promise completion on the later loop
+  resolved_http <- NULL
+  promises::then(p_resp, onFulfilled = function(r) resolved_http <<- r)
+  t0 <- Sys.time()
+  while (is.null(resolved_http) && as.numeric(difftime(Sys.time(), t0, units = "secs")) < 3) {
+    later::run_now(0.02)
+  }
+  expect_false(is.null(resolved_http))
+  expect_identical(resolved_http$status, 200L)
+  parsed_ok <- jsonlite::fromJSON(resolved_http$body)
+  expect_true(parsed_ok$ok)
+  expect_false(isTRUE(converser_env[["chat_in_flight"]]))
+  expect_true(any(grepl("Async reply works!", unlist(parsed_ok$messages$raw_md), fixed = TRUE)))
+
+  # 5. Test /api/cancel_chat discards late promise results without mutating chat history
+  converser_env[["active_chat"]] <- make_mock_chat("Should never appear!", delay = 0.15)
+  hist_before_cancel <- length(converser_env[["chat_history_ui"]])
+  p_cancel_target <- handle_sidebar_http_request(req)
+  expect_true(promises::is.promising(p_cancel_target))
+
+  cancel_resp <- handle_sidebar_http_request(list(PATH_INFO = "/api/cancel_chat", REQUEST_METHOD = "POST"))
+  parsed_cancel <- jsonlite::fromJSON(cancel_resp$body)
+  expect_true(parsed_cancel$ok)
+  expect_true(parsed_cancel$cancelled)
+  expect_false(isTRUE(converser_env[["chat_in_flight"]]))
+
+  late_res <- NULL
+  promises::then(p_cancel_target, onFulfilled = function(r) late_res <<- r)
+  t0 <- Sys.time()
+  while (is.null(late_res) && as.numeric(difftime(Sys.time(), t0, units = "secs")) < 3) {
+    later::run_now(0.02)
+  }
+  expect_false(is.null(late_res))
+  parsed_late <- jsonlite::fromJSON(late_res$body)
+  expect_false(parsed_late$ok)
+  expect_true(isTRUE(parsed_late$cancelled))
+  # Assistant reply must NOT have been appended to chat_history_ui
+  expect_equal(length(converser_env[["chat_history_ui"]]), hist_before_cancel + 1L)
+
+  # 6. Test fail-fast on 401 error (no retries)
+  converser_env[["active_chat"]] <- make_mock_chat(delay = 0.05, fail_msg = "HTTP 401 Unauthorized")
+  p_err <- handle_sidebar_http_request(req)
+  err_res <- NULL
+  promises::then(p_err, onFulfilled = function(r) err_res <<- r)
+  t0 <- Sys.time()
+  while (is.null(err_res) && as.numeric(difftime(Sys.time(), t0, units = "secs")) < 3) {
+    later::run_now(0.02)
+  }
+  expect_false(is.null(err_res))
+  expect_false(isTRUE(converser_env[["chat_in_flight"]]))
+  parsed_err <- jsonlite::fromJSON(err_res$body)
+  expect_true(any(grepl("HTTP 401 Unauthorized", unlist(parsed_err$messages$raw_md), fixed = TRUE)))
+})
+
+test_that("converser_check_update_async runs non-blocking via promises on cache miss", {
+  converser_env[["update_check_info"]] <- NULL
+  on.exit(converser_env[["update_check_info"]] <- NULL, add = TRUE)
+
+  req_body <- jsonlite::toJSON(list(force = TRUE), auto_unbox = TRUE)
+  req <- list(
+    PATH_INFO = "/api/check_update",
+    REQUEST_METHOD = "POST",
+    rook.input = list(read_lines = function() req_body)
+  )
+  p_upd <- handle_sidebar_http_request(req)
+  expect_true(promises::is.promising(p_upd))
+
+  upd_res <- NULL
+  promises::then(p_upd, onFulfilled = function(r) upd_res <<- r)
+  t0 <- Sys.time()
+  while (is.null(upd_res) && as.numeric(difftime(Sys.time(), t0, units = "secs")) < 5) {
+    later::run_now(0.05)
+  }
+  expect_false(is.null(upd_res))
+  expect_identical(upd_res$status, 200L)
+  parsed <- jsonlite::fromJSON(upd_res$body)
+  expect_true(parsed$ok)
+  expect_true(nzchar(parsed$current_version))
 })
 
 

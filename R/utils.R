@@ -4,19 +4,6 @@ converser_env <- rlang::new_environment()
 # Package Startup Hooks (.onLoad & .onAttach) ----------------------------------
 
 .onLoad <- function(libname, pkgname) {
-  # Muffle RStudio 2026's internal `.Call("rs_getBrowserEnv")` NULL-pointer warning in R 4.4+
-  tryCatch(
-    globalCallingHandlers(warning = function(w) {
-      msg <- conditionMessage(w)
-      call_str <- paste(deparse(conditionCall(w)), collapse = " ")
-      if (grepl("rs_getBrowserEnv", call_str, fixed = TRUE) ||
-          (grepl("converting NULL pointer to R NULL", msg, fixed = TRUE) && grepl("rs_", call_str, fixed = TRUE))) {
-        tryInvokeRestart("muffleWarning")
-      }
-    }),
-    error = function(e) NULL
-  )
-
   # Load saved JSON settings into options/env without invoking RStudio/cli hooks
   suppressWarnings(
     tryCatch(
@@ -25,8 +12,9 @@ converser_env <- rlang::new_environment()
     )
   )
 
-  # Ensure task callback is active to track console commands and viewer events
+  # Ensure task callback and error tracker are active to track console commands, errors, and viewer events
   tryCatch(ensure_viewer_task_callback(), error = function(e) NULL)
+  tryCatch(ensure_error_tracker(), error = function(e) NULL)
 }
 
 .onAttach <- function(libname, pkgname) {
@@ -162,9 +150,14 @@ converser_load_saved_config <- function(quiet = FALSE, init_chat = TRUE) {
     options(converser.skill_text = read_skill_files(saved$skill_file))
   }
 
+  eff_saved <- saved$reasoning_effort %||% "low"
+  if (!nzchar(trimws(eff_saved)) || identical(eff_saved, "none")) {
+    eff_saved <- "low"
+  }
+
   converser_env[["openrouter_settings"]] <- list(
     model = saved$model %||% "deepseek/deepseek-v4.1-flash",
-    reasoning_effort = saved$reasoning_effort %||% "low",
+    reasoning_effort = eff_saved,
     zdr = if (is.null(saved$zdr)) TRUE else isTRUE(saved$zdr),
     data_collection = saved$data_collection %||% "deny",
     allow_fallbacks = if (is.null(saved$allow_fallbacks)) TRUE else isTRUE(saved$allow_fallbacks)
@@ -175,7 +168,7 @@ converser_load_saved_config <- function(quiet = FALSE, init_chat = TRUE) {
       tryCatch(
         converser_use_openrouter(
           model = saved$model %||% "deepseek/deepseek-v4.1-flash",
-          reasoning_effort = saved$reasoning_effort %||% "low",
+          reasoning_effort = eff_saved,
           zdr = if (is.null(saved$zdr)) TRUE else isTRUE(saved$zdr),
           data_collection = saved$data_collection %||% "deny",
           allow_fallbacks = if (is.null(saved$allow_fallbacks)) TRUE else isTRUE(saved$allow_fallbacks),
@@ -380,11 +373,13 @@ converser_use_openrouter <- function(
 
   api_args <- list(provider = provider_cfg)
 
-  if (!is.null(reasoning_effort) && nzchar(trimws(reasoning_effort)) && !identical(reasoning_effort, "default")) {
+  reasoning_effort <- if (is.null(reasoning_effort) || !nzchar(trimws(reasoning_effort))) "low" else trimws(reasoning_effort)
+
+  if (!identical(reasoning_effort, "default")) {
     if (identical(reasoning_effort, "none")) {
       api_args$reasoning <- list(effort = "none", exclude = TRUE)
     } else {
-      api_args$reasoning <- list(effort = trimws(reasoning_effort), exclude = TRUE)
+      api_args$reasoning <- list(effort = reasoning_effort, exclude = TRUE)
     }
   }
 
@@ -403,7 +398,7 @@ converser_use_openrouter <- function(
 
   converser_env[["openrouter_settings"]] <- list(
     model = model,
-    reasoning_effort = reasoning_effort %||% "default",
+    reasoning_effort = reasoning_effort,
     zdr = isTRUE(zdr),
     data_collection = data_collection,
     allow_fallbacks = isTRUE(allow_fallbacks)
@@ -428,7 +423,16 @@ converser_use_openrouter <- function(
   converser_clear_context_cache()
 
   if (isTRUE(persist)) {
-    converser_save_config(api_key = api_key)
+    converser_save_config(
+      settings = list(
+        model = model,
+        reasoning_effort = reasoning_effort,
+        zdr = isTRUE(zdr),
+        data_collection = data_collection,
+        allow_fallbacks = isTRUE(allow_fallbacks)
+      ),
+      api_key = api_key
+    )
   }
 
   invisible(chat)
@@ -684,10 +688,10 @@ inspect_current_settings <- function(include_api_key = TRUE) {
         if (!is.null(extra$provider$allow_fallbacks)) allow_fallbacks <- isTRUE(extra$provider$allow_fallbacks)
       }
       if (!is.null(extra$reasoning)) {
-        if (isTRUE(extra$reasoning$exclude)) {
-          reasoning_effort <- "none"
-        } else if (!is.null(extra$reasoning$effort)) {
+        if (!is.null(extra$reasoning$effort) && nzchar(as.character(extra$reasoning$effort))) {
           reasoning_effort <- as.character(extra$reasoning$effort)
+        } else if (isTRUE(extra$reasoning$exclude)) {
+          reasoning_effort <- "default"
         }
       } else {
         reasoning_effort <- "default"
@@ -742,6 +746,11 @@ converser_peek <- function() {
 #' @rdname converser_peek
 #' @export
 converser_reset <- function() {
+  if (!is.null(converser_env[["chat_request_id"]])) {
+    converser_env[["chat_cancelled_id"]] <- converser_env[["chat_request_id"]]
+  }
+  converser_env[["chat_in_flight"]] <- FALSE
+  converser_env[["chat_in_flight_since"]] <- NULL
   converser_env[["active_chat"]] <- NULL
   converser_env[["last_inline_chat"]] <- NULL
   converser_env[["last_call_chat"]] <- NULL
@@ -958,4 +967,147 @@ is_cursor_inside_chunk <- function(contents, row) {
     }
   }
   FALSE
+}
+
+# Version Check & Automatic Update Notifications ------------------------------
+
+parse_remote_version_from_desc <- function(desc_txt) {
+  if (is.null(desc_txt) || !is.character(desc_txt) || !nzchar(desc_txt)) return(NULL)
+  m <- regexec("(?m)^Version:\\s*([0-9.-]+)", desc_txt, perl = TRUE)
+  matches <- regmatches(desc_txt, m)[[1L]]
+  if (length(matches) >= 2L) {
+    trimws(matches[[2L]])
+  } else {
+    NULL
+  }
+}
+
+build_update_check_result <- function(remote_ver, current_ver, repo = "tironesr/ConverseR", checked_at = Sys.time()) {
+  update_avail <- FALSE
+  if (!is.null(remote_ver) && nzchar(remote_ver)) {
+    cmp <- tryCatch(utils::compareVersion(remote_ver, current_ver), error = function(e) 0L)
+    update_avail <- (cmp > 0L)
+  }
+
+  install_cmd <- if (requireNamespace("pak", quietly = TRUE)) {
+    sprintf('pak::pak("%s")', repo)
+  } else if (requireNamespace("remotes", quietly = TRUE)) {
+    sprintf('remotes::install_github("%s")', repo)
+  } else {
+    sprintf('if (!requireNamespace("remotes", quietly = TRUE)) install.packages("remotes"); remotes::install_github("%s")', repo)
+  }
+
+  list(
+    ok = TRUE,
+    update_available = update_avail,
+    current_version = current_ver,
+    latest_version = remote_ver %||% current_ver,
+    install_cmd = install_cmd,
+    repo_url = sprintf("https://github.com/%s", repo),
+    checked_at = checked_at
+  )
+}
+
+check_remote_converser_version <- function(repo = "tironesr/ConverseR", branch = "main", timeout = 2.5) {
+  raw_url <- sprintf("https://raw.githubusercontent.com/%s/%s/DESCRIPTION", repo, branch)
+  desc_txt <- tryCatch({
+    if (requireNamespace("curl", quietly = TRUE)) {
+      h <- curl::new_handle(timeout = as.integer(ceiling(timeout)))
+      res <- curl::curl_fetch_memory(raw_url, handle = h)
+      if (identical(res$status_code, 200L)) {
+        rawToChar(res$content)
+      } else {
+        NULL
+      }
+    } else {
+      old_opt <- getOption("timeout")
+      on.exit(options(timeout = old_opt), add = TRUE)
+      options(timeout = timeout)
+      con <- url(raw_url, open = "r")
+      on.exit(tryCatch(close(con), error = function(e) NULL), add = TRUE)
+      paste(readLines(con, warn = FALSE), collapse = "\n")
+    }
+  }, error = function(e) NULL)
+
+  parse_remote_version_from_desc(desc_txt)
+}
+
+#' Check for ConverseR Updates
+#'
+#' Checks whether a newer version of ConverseR is available on GitHub.
+#' Results are cached in memory for 24 hours to prevent repeated network requests.
+#'
+#' @param force Logical; if `TRUE`, bypasses the 24-hour cache and checks immediately.
+#' @param repo Character; the GitHub repository path (default: `"tironesr/ConverseR"`).
+#' @param branch Character; git branch to check (default: `"main"`).
+#'
+#' @return A list with fields:
+#'   - `ok`: Logical TRUE.
+#'   - `update_available`: Logical indicating whether an update is available.
+#'   - `current_version`: Currently installed package version.
+#'   - `latest_version`: Latest version detected on GitHub.
+#'   - `install_cmd`: Recommended R command to install the update.
+#'   - `repo_url`: URL of the GitHub repository.
+#'   - `checked_at`: Timestamp of the check.
+#' @export
+converser_check_update <- function(force = FALSE, repo = "tironesr/ConverseR", branch = "main") {
+  current_ver <- tryCatch(as.character(utils::packageVersion("ConverseR")), error = function(e) "0.4.0")
+  now <- Sys.time()
+
+  cached <- converser_env[["update_check_info"]]
+  if (!isTRUE(force) && !is.null(cached) && is.list(cached)) {
+    last_check <- cached$checked_at
+    if (inherits(last_check, "POSIXt") && as.numeric(difftime(now, last_check, units = "secs")) < 86400) {
+      return(cached)
+    }
+  }
+
+  remote_ver <- check_remote_converser_version(repo = repo, branch = branch)
+  res <- build_update_check_result(remote_ver, current_ver, repo = repo, checked_at = now)
+  converser_env[["update_check_info"]] <- res
+  res
+}
+
+# Non-blocking async update check for the httpuv sidebar so startup never blocks R
+converser_check_update_async <- function(force = FALSE, repo = "tironesr/ConverseR", branch = "main", timeout = 2.5) {
+  current_ver <- tryCatch(as.character(utils::packageVersion("ConverseR")), error = function(e) "0.4.0")
+  now <- Sys.time()
+
+  cached <- converser_env[["update_check_info"]]
+  if (!isTRUE(force) && !is.null(cached) && is.list(cached)) {
+    last_check <- cached$checked_at
+    if (inherits(last_check, "POSIXt") && as.numeric(difftime(now, last_check, units = "secs")) < 86400) {
+      return(cached)
+    }
+  }
+
+  raw_url <- sprintf("https://raw.githubusercontent.com/%s/%s/DESCRIPTION", repo, branch)
+  req <- httr2::req_timeout(
+    httr2::req_error(httr2::request(raw_url), is_error = function(resp) FALSE),
+    seconds = timeout
+  )
+
+  p <- httr2::req_perform_promise(req)
+  promises::then(
+    p,
+    onFulfilled = function(resp) {
+      entry_err <- snapshot_user_errmessage()
+      on.exit(record_internal_errmessage(entry_err), add = TRUE)
+      remote_ver <- NULL
+      if (identical(httr2::resp_status(resp), 200L)) {
+        desc_txt <- tryCatch(httr2::resp_body_string(resp), error = function(e) NULL)
+        remote_ver <- parse_remote_version_from_desc(desc_txt)
+      }
+      res <- build_update_check_result(remote_ver, current_ver, repo = repo, checked_at = Sys.time())
+      converser_env[["update_check_info"]] <- res
+      res
+    },
+    onRejected = function(e) {
+      entry_err <- snapshot_user_errmessage()
+      on.exit(record_internal_errmessage(entry_err), add = TRUE)
+      res <- build_update_check_result(NULL, current_ver, repo = repo, checked_at = Sys.time())
+      converser_env[["update_check_info"]] <- res
+      res
+    }
+  )
 }

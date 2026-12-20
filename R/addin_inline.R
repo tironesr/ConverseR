@@ -154,9 +154,18 @@ invoke_stream_with_fallback <- function(assistant, turn, context, mode, has_sele
 strip_reasoning_from_chat <- function(chat) {
   tryCatch(
     {
-      prov <- chat$get_provider()
-      if (!is.null(prov@extra_args$reasoning)) {
-        prov@extra_args$reasoning <- NULL
+      priv <- chat[[".__enclos_env__"]][["private"]]
+      if (!is.null(priv) && !is.null(priv[["provider"]])) {
+        cur_extra <- priv[["provider"]]@extra_args
+        if (!is.null(cur_extra$reasoning)) {
+          if (identical(cur_extra$reasoning$effort, "none")) {
+            # If model rejected effort = "none" because it requires reasoning, upgrade to low with exclude = TRUE
+            cur_extra$reasoning <- list(effort = "low", exclude = TRUE)
+          } else {
+            cur_extra$reasoning <- NULL
+          }
+          priv[["provider"]]@extra_args <- cur_extra
+        }
       }
     },
     error = function(e) NULL

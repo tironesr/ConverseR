@@ -193,6 +193,14 @@ construct_turn <- function(
   window_lines = get_converser_window(),
   cache_context = FALSE
 ) {
+  # Capture error context FIRST before fetch_code_context / fetch_env_context
+  # so internal tryCatch() calls during AST/environment inspection cannot touch geterrmessage()
+  err_ctx <- if (isTRUE(include_error)) {
+    capture_error_context(context = context)
+  } else {
+    character(0)
+  }
+
   code_ctx <- fetch_code_context(
     context,
     prompt = user_prompt,
@@ -216,12 +224,6 @@ construct_turn <- function(
     character(0)
   }
 
-  err_ctx <- if (isTRUE(include_error)) {
-    capture_error_context(context = context)
-  } else {
-    character(0)
-  }
-
   effective_prompt <- if (isTRUE(is_consult)) {
     paste0(
       "[Model Consultation Request]: The user has highlighted a statistical model call and requested an interactive statistical consultation. Examine the model call, full script, and .GlobalEnv data objects, then provide tailored, non-jargony guidance.\n\n",
@@ -229,7 +231,7 @@ construct_turn <- function(
     )
   } else if (isTRUE(include_error)) {
     paste0(
-      "[Error Diagnosis Request]: The user encountered an R error and requested a diagnosis and fix. Inspect the exact line/block of code that led to the error, the error message, the surrounding script context, and .GlobalEnv objects. Explain the cause concisely and provide the corrected code in a ready-to-run ```r ... ``` code block.\n\n",
+      "[Error Diagnosis Request]: The user encountered an R error and requested a diagnosis and fix. IMPORTANT: Diagnose ONLY the current error shown in the 'Recent R Console Error / Backtrace' section of THIS message below (ignore any earlier errors discussed in prior conversation turns or unrelated code in the script). Inspect the failing code, error message, and .GlobalEnv objects, explain the cause concisely, and provide the corrected code in a ready-to-run ```r ... ``` code block.\n\n",
       user_prompt
     )
   } else {

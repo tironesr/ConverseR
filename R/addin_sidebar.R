@@ -29,6 +29,10 @@ converser <- function(viewer = c("pane", "browser")) {
 converser_sidebar <- function(viewer = c("pane", "browser")) {
   viewer <- arg_match(viewer)
 
+  ensure_global_error_handler()
+  tryCatch(ensure_error_tracker(), error = function(e) NULL)
+  ensure_viewer_task_callback()
+
   chat <- converser_env[["active_chat"]] %||% get_converser_chat(register_tools = TRUE)
   if (!is.null(chat)) {
     ctx <- get_safe_editor_context()
@@ -71,6 +75,12 @@ converser_stop_sidebar <- function() {
     cli_inform(c("v" = "Stopped ConverseR background sidebar server."))
   }
   invisible(NULL)
+}
+
+#' @rdname converser_stop_sidebar
+#' @export
+converser_stop <- function() {
+  converser_stop_sidebar()
 }
 
 # Viewer Pane Replacement Interception & Deferred Task Callback ---------------
@@ -228,6 +238,248 @@ ensure_viewer_task_callback <- function() {
   invisible(NULL)
 }
 
+extract_user_call_from_stack <- function(calls) {
+  if (is.null(calls) || length(calls) == 0L) return("")
+  skip_fns <- c(
+    ".handleSimpleError", "h", "handler",
+    "converser_record_console_error", "converser_global_error_handler",
+    "ensure_error_tracker", "ensure_global_error_handler", "register_gch_now",
+    "invoke_orig_error_option", "tryCatch", "tryCatchList", "tryCatchOne",
+    "doTryCatch", "try", "withCallingHandlers", "suppressWarnings",
+    "suppressMessages", "suppressPackageStartupMessages", "addTaskCallback",
+    "eval", "evalq", "withVisible", "source", "signalCondition", "stop",
+    "abort", "cli_abort", "signal_abort", "try_fetch", "eval_tidy",
+    "handle_sidebar_http_request", "converser_viewer_callback_handler"
+  )
+  for (idx in seq_along(calls)) {
+    cl <- calls[[idx]]
+    if (!is.call(cl) || length(cl) == 0L) next
+    hd <- cl[[1L]]
+    if (is.function(hd) || (is.call(hd) && identical(hd[[1L]], as.name("function")))) {
+      next
+    }
+    fn_nm <- if (is.symbol(hd)) {
+      as.character(hd)
+    } else if (is.call(hd) && length(hd) == 3L && as.character(hd[[1L]]) %in% c("::", ":::")) {
+      as.character(hd[[3L]])
+    } else {
+      ""
+    }
+    if (fn_nm %in% skip_fns || grepl("^\\.rs\\.", fn_nm)) next
+
+    c_str <- tryCatch(paste(deparse(cl, width.cutoff = 500L), collapse = "\n"), error = function(e) "")
+    c_trim <- trimws(c_str)
+    if (!nzchar(c_trim)) next
+    if (grepl("^(\\(function|function\\s*\\(|\\{|\\.rs\\.|ConverseR:::|rlang::|cli::|\\.handleSimpleError|tryCatch|withCallingHandlers|eval\\()", c_trim)) {
+      next
+    }
+    return(c_trim)
+  }
+  ""
+}
+
+converser_global_error_handler <- function(e) {
+  calls <- sys.calls()
+  for (cl in calls) {
+    if (is.call(cl) && length(cl) >= 1L && is.symbol(cl[[1L]])) {
+      nm <- as.character(cl[[1L]])
+      if (nm %in% c("handle_sidebar_http_request", "converser_viewer_callback_handler", "fetch_env_context", "fetch_code_context")) {
+        return(invisible(NULL))
+      }
+    }
+  }
+
+  c_msg <- conditionMessage(e) %||% ""
+  clean_msg <- gsub("\033\\[[0-9;]*[a-zA-Z]", "", c_msg)
+  if (grepl("Can't show last error because no error was recorded", clean_msg, fixed = TRUE) ||
+      grepl("should not be called with handlers on the stack", clean_msg, fixed = TRUE) ||
+      grepl("Cannot determine terminal size", clean_msg, fixed = TRUE)) {
+    return(invisible(NULL))
+  }
+
+  c_call <- conditionCall(e)
+  call_str <- if (!is.null(c_call)) {
+    paste(deparse(c_call, width.cutoff = 500L), collapse = "\n")
+  } else {
+    ""
+  }
+
+  formatted_err <- if (nzchar(trimws(call_str))) {
+    sprintf("Error in %s : %s", trimws(call_str), trimws(clean_msg))
+  } else {
+    sprintf("Error: %s", trimws(clean_msg))
+  }
+
+  if (inherits(e, "rlang_error")) {
+    converser_env[["last_uncaught_rlang_error"]] <- e
+    converser_env[["last_error_was_rlang"]] <- TRUE
+  } else {
+    converser_env[["last_uncaught_rlang_error"]] <- NULL
+    converser_env[["last_error_was_rlang"]] <- FALSE
+  }
+
+  top_code <- extract_user_call_from_stack(calls)
+  if (!nzchar(top_code) && nzchar(trimws(call_str))) {
+    top_code <- trimws(call_str)
+  }
+
+  now <- Sys.time()
+  converser_env[["last_real_errmessage"]] <- formatted_err
+  converser_env[["last_uncaught_errmessage"]] <- formatted_err
+  converser_env[["last_gch_time"]] <- now
+  converser_env[["last_error_time"]] <- now
+
+  if (nzchar(top_code)) {
+    converser_env[["last_error_code"]] <- top_code
+    converser_env[["last_error_code_errmessage"]] <- formatted_err
+  } else {
+    converser_env[["last_error_code"]] <- NULL
+    converser_env[["last_error_code_errmessage"]] <- NULL
+  }
+
+  invisible(NULL)
+}
+
+has_condition_handlers_on_stack <- function() {
+  calls <- sys.calls()
+  if (length(calls) == 0L) return(FALSE)
+  handler_fns <- c(
+    "tryCatch", "tryCatchList", "tryCatchOne", "doTryCatch", "try",
+    "withCallingHandlers", "suppressWarnings", "suppressMessages",
+    "suppressPackageStartupMessages", "try_fetch", "eval_tidy",
+    "test_that", "test_code", "test_file", "source"
+  )
+  for (cl in calls) {
+    if (is.call(cl) && length(cl) >= 1L) {
+      hd <- cl[[1L]]
+      fn_nm <- if (is.symbol(hd)) {
+        as.character(hd)
+      } else if (is.call(hd) && length(hd) == 3L && as.character(hd[[1L]]) %in% c("::", ":::")) {
+        as.character(hd[[3L]])
+      } else {
+        ""
+      }
+      if (fn_nm %in% handler_fns) return(TRUE)
+    }
+  }
+  FALSE
+}
+
+register_gch_now <- function() {
+  converser_env[["gch_later_scheduled"]] <- FALSE
+  if (has_condition_handlers_on_stack()) {
+    return(invisible(NULL))
+  }
+  existing <- globalCallingHandlers()
+  for (h in existing) {
+    if (isTRUE(attr(h, "converser_gch"))) {
+      return(invisible(NULL))
+    }
+  }
+  fn <- function(e) {
+    ConverseR:::converser_global_error_handler(e)
+  }
+  attr(fn, "converser_gch") <- TRUE
+  globalCallingHandlers(error = fn)
+  invisible(NULL)
+}
+
+ensure_global_error_handler <- function() {
+  existing <- globalCallingHandlers()
+  for (h in existing) {
+    if (isTRUE(attr(h, "converser_gch"))) {
+      return(invisible(NULL))
+    }
+  }
+  if (!has_condition_handlers_on_stack() && sys.nframe() <= 2L) {
+    register_gch_now()
+    return(invisible(NULL))
+  }
+  if (!isTRUE(converser_env[["gch_later_scheduled"]]) && requireNamespace("later", quietly = TRUE)) {
+    converser_env[["gch_later_scheduled"]] <- TRUE
+    later::later(register_gch_now, delay = 0)
+  }
+  invisible(NULL)
+}
+
+invoke_orig_error_option <- function() {
+  orig_fn <- converser_env[["orig_error_option_fn"]]
+  if (is.function(orig_fn)) {
+    tryCatch(orig_fn(), error = function(e) NULL)
+  }
+  invisible(NULL)
+}
+
+converser_record_console_error <- function() {
+  tryCatch({
+    raw_err <- trimws(geterrmessage())
+    gch_time <- converser_env[["last_gch_time"]]
+    recent_gch <- !is.null(gch_time) && as.numeric(difftime(Sys.time(), gch_time, units = "secs")) < 1.0
+
+    if (nzchar(raw_err) && !is_internal_noise_errmessage(raw_err)) {
+      converser_env[["last_real_errmessage"]] <- raw_err
+      converser_env[["last_uncaught_errmessage"]] <- raw_err
+      converser_env[["last_uncaught_raw_geterrmessage"]] <- raw_err
+      converser_env[["last_error_time"]] <- Sys.time()
+    }
+
+    if (recent_gch) {
+      if (nzchar(raw_err) && !is.null(converser_env[["last_error_code"]])) {
+        converser_env[["last_error_code_errmessage"]] <- raw_err
+      }
+      return(invisible(NULL))
+    }
+
+    # If globalCallingHandlers did not fire, check if this error differs from any prior rlang error
+    rlang_ok <- is_rlang_error_current(
+      tryCatch(getFromNamespace("peek_last_error", "rlang")(), error = function(e) NULL),
+      raw_err
+    )
+    converser_env[["last_error_was_rlang"]] <- isTRUE(rlang_ok)
+    if (!isTRUE(rlang_ok)) {
+      converser_env[["last_uncaught_rlang_error"]] <- NULL
+    }
+
+    top_code <- extract_user_call_from_stack(sys.calls())
+    if (!nzchar(top_code) && nzchar(raw_err)) {
+      top_code <- extract_call_from_errmsg(raw_err) %||% ""
+    }
+
+    if (nzchar(top_code)) {
+      converser_env[["last_error_code"]] <- top_code
+      converser_env[["last_error_code_errmessage"]] <- raw_err
+    } else {
+      converser_env[["last_error_code"]] <- NULL
+      converser_env[["last_error_code_errmessage"]] <- NULL
+    }
+  }, error = function(e) NULL)
+  invisible(NULL)
+}
+
+ensure_error_tracker <- function(force = FALSE) {
+  if (!interactive() && !isTRUE(force)) {
+    return(invisible(NULL))
+  }
+  cur_opt <- getOption("error")
+  hook_call <- quote(ConverseR:::converser_record_console_error())
+  if (is.null(cur_opt)) {
+    options(error = hook_call)
+  } else if (is.call(cur_opt) || is.expression(cur_opt)) {
+    opt_txt <- paste(deparse(cur_opt), collapse = " ")
+    if (!grepl("converser_record_console_error", opt_txt, fixed = TRUE)) {
+      options(error = as.call(list(as.name("{"), hook_call, cur_opt)))
+    }
+  } else if (is.function(cur_opt)) {
+    fn_txt <- paste(deparse(body(cur_opt)), collapse = " ")
+    if (!grepl("converser_record_console_error", fn_txt, fixed = TRUE)) {
+      converser_env[["orig_error_option_fn"]] <- cur_opt
+      orig_call <- quote(ConverseR:::invoke_orig_error_option())
+      options(error = as.call(list(as.name("{"), hook_call, orig_call)))
+    }
+  }
+  invisible(NULL)
+}
+
 remove_viewer_task_callback <- function() {
   cb_names <- getTaskCallbackNames()
   if ("converser_viewer_guard" %in% cb_names) {
@@ -237,6 +489,9 @@ remove_viewer_task_callback <- function() {
 }
 
 converser_deliver_viewer_notice <- function() {
+  entry_err <- snapshot_user_errmessage()
+  on.exit(record_internal_errmessage(entry_err), add = TRUE)
+
   if (!isTRUE(converser_env[["viewer_overwritten"]])) {
     return(invisible(NULL))
   }
@@ -285,6 +540,12 @@ converser_debounce_notice <- function(delay = 0.35) {
 }
 
 converser_viewer_callback_handler <- function(expr, value, ok, visible, now = FALSE) {
+  entry_err <- snapshot_user_errmessage()
+  on.exit(record_internal_errmessage(entry_err), add = TRUE)
+
+  ensure_global_error_handler()
+  tryCatch(ensure_error_tracker(), error = function(e) NULL)
+
   # Track the most recent console expression & errors for diagnostic tools
   if (!missing(expr) && !is.null(expr)) {
     code_str <- tryCatch(paste(deparse(expr), collapse = "\n"), error = function(e) "")
@@ -293,6 +554,7 @@ converser_viewer_callback_handler <- function(expr, value, ok, visible, now = FA
       converser_env[["last_console_time"]] <- Sys.time()
       if (!isTRUE(ok)) {
         converser_env[["last_error_code"]] <- code_str
+        converser_env[["last_error_code_errmessage"]] <- trimws(geterrmessage())
       }
     }
   }
@@ -322,7 +584,7 @@ ensure_nonblocking_server <- function() {
   srv <- httpuv::startServer(
     host = "127.0.0.1",
     port = port,
-    app = list(call = handle_sidebar_http_request)
+    app = list(call = function(req) ConverseR:::handle_sidebar_http_request(req))
   )
 
   converser_env[["httpuv_server"]] <- srv
@@ -331,18 +593,29 @@ ensure_nonblocking_server <- function() {
   sprintf("http://127.0.0.1:%d/", port)
 }
 
-get_safe_editor_context <- function() {
+get_safe_editor_context <- function(force = FALSE) {
   if (!rstudioapi::isAvailable()) return(NULL)
-  tryCatch(
+  now <- as.numeric(Sys.time())
+  last_ctx <- converser_env[["last_editor_ctx"]]
+  last_time <- converser_env[["last_editor_ctx_time"]] %||% 0
+  if (!isTRUE(force) && !is.null(last_ctx) && (now - last_time < 0.8)) {
+    return(last_ctx)
+  }
+  ctx <- tryCatch(
     rstudioapi::getSourceEditorContext(),
     error = function(e) {
       tryCatch(rstudioapi::getActiveDocumentContext(), error = function(e2) NULL)
     }
   )
+  if (!is.null(ctx)) {
+    converser_env[["last_editor_ctx"]] <- ctx
+    converser_env[["last_editor_ctx_time"]] <- now
+  }
+  ctx
 }
 
-has_active_selection <- function() {
-  ctx <- get_safe_editor_context()
+has_active_selection <- function(ctx = NULL) {
+  if (is.null(ctx)) ctx <- get_safe_editor_context()
   if (is.null(ctx)) return(FALSE)
   sel_text <- tryCatch(
     {
@@ -357,8 +630,8 @@ has_active_selection <- function() {
   nzchar(sel_text)
 }
 
-detect_active_model_selection <- function() {
-  ctx <- get_safe_editor_context()
+detect_active_model_selection <- function(ctx = NULL) {
+  if (is.null(ctx)) ctx <- get_safe_editor_context()
   if (is.null(ctx)) return(list(has_selection = FALSE, has_model = FALSE, model_fn = NULL))
   sel_text <- tryCatch(
     {
@@ -385,11 +658,11 @@ detect_active_model_selection <- function() {
 
 handle_sidebar_http_request <- function(req) {
   # Snapshot geterrmessage() immediately upon any incoming request before any
-  # tryCatch() in the HTTP router can touch R's internal error message buffer!
-  raw_err <- trimws(geterrmessage())
-  if (nzchar(raw_err) && !grepl("Can't show last error because no error was recorded", raw_err, fixed = TRUE)) {
-    converser_env[["last_real_errmessage"]] <- raw_err
-  }
+  # tryCatch() in the HTTP router can touch R's internal error message buffer,
+  # and ignore any internal caught error message produced during a previous HTTP call.
+  entry_err <- snapshot_user_errmessage()
+  on.exit(record_internal_errmessage(entry_err), add = TRUE)
+  ensure_global_error_handler()
 
   path <- req$PATH_INFO %||% "/"
   method <- req$REQUEST_METHOD %||% "GET"
@@ -429,19 +702,37 @@ handle_sidebar_http_request <- function(req) {
     }
   }
 
+  json_response <- function(payload) {
+    list(
+      status = 200L,
+      headers = list(
+        "Content-Type" = "application/json; charset=utf-8",
+        "Cache-Control" = "no-store"
+      ),
+      body = jsonlite::toJSON(payload, auto_unbox = TRUE, null = "null")
+    )
+  }
+
   res_payload <- tryCatch(
     dispatch_api_route(path, body_data),
     error = function(e) list(ok = FALSE, error = conditionMessage(e))
   )
 
-  list(
-    status = 200L,
-    headers = list(
-      "Content-Type" = "application/json; charset=utf-8",
-      "Cache-Control" = "no-store"
-    ),
-    body = jsonlite::toJSON(res_payload, auto_unbox = TRUE, null = "null")
-  )
+  if (promises::is.promising(res_payload)) {
+    return(
+      promises::then(
+        res_payload,
+        onFulfilled = function(resolved_payload) {
+          json_response(resolved_payload)
+        },
+        onRejected = function(e) {
+          json_response(list(ok = FALSE, error = conditionMessage(e)))
+        }
+      )
+    )
+  }
+
+  json_response(res_payload)
 }
 
 dispatch_api_route <- function(path, body) {
@@ -475,6 +766,9 @@ dispatch_api_route <- function(path, body) {
   if (identical(path, "/api/chat")) {
     return(api_post_chat(body))
   }
+  if (identical(path, "/api/cancel_chat")) {
+    return(api_post_cancel_chat())
+  }
   if (identical(path, "/api/diff")) {
     return(api_post_diff(body))
   }
@@ -490,6 +784,10 @@ dispatch_api_route <- function(path, body) {
   if (identical(path, "/api/guide")) {
     converser_guide(browser = TRUE)
     return(list(ok = TRUE, message = "Opened Getting Started Guide in your browser"))
+  }
+  if (identical(path, "/api/check_update")) {
+    force <- isTRUE(body$force)
+    return(converser_check_update_async(force = force))
   }
   if (identical(path, "/api/undo")) {
     converser_undo()
@@ -677,10 +975,52 @@ api_post_upload_skill_zip <- function(body) {
   )
 }
 
+api_post_cancel_chat <- function() {
+  if (!is.null(converser_env[["chat_request_id"]])) {
+    converser_env[["chat_cancelled_id"]] <- converser_env[["chat_request_id"]]
+  }
+  converser_env[["chat_in_flight"]] <- FALSE
+  converser_env[["chat_in_flight_since"]] <- NULL
+  list(ok = TRUE, cancelled = TRUE, message = "Cancelled active request.")
+}
+
+classify_chat_retry_strategy <- function(err_msg, has_plot = FALSE) {
+  msg <- tolower(trimws(err_msg %||% ""))
+  if (!nzchar(msg)) return(NULL)
+
+  # Fail fast on auth, billing/quota, rate-limit, timeout, network, or 5xx errors
+  if (grepl("(401|403|429|500|502|503|504|unauthorized|forbidden|api[_ ]?key|authentication|rate.?limit|quota|credits|insufficient|timeout|timed out|could not resolve|connection|reset by peer|aborted|cancelled|canceled)", msg, perl = TRUE)) {
+    return(NULL)
+  }
+
+  if (isTRUE(has_plot) && grepl("(image|vision|multimodal|media|content.?type|unsupported|400|422)", msg, perl = TRUE)) {
+    return("vision")
+  }
+
+  if (grepl("(tool|function.?call|tool_choice|tools)", msg, perl = TRUE)) {
+    return("reasoning_no_tools")
+  }
+
+  if (grepl("(reasoning|effort|exclude|400|422|invalid.?request|unsupported|not supported)", msg, perl = TRUE)) {
+    return("reasoning")
+  }
+
+  NULL
+}
+
 api_post_chat <- function(body) {
   prompt_str <- trimws(body$prompt %||% "")
   if (!nzchar(prompt_str)) {
     return(list(ok = FALSE, error = "Empty prompt."))
+  }
+
+  if (isTRUE(converser_env[["chat_in_flight"]])) {
+    since <- converser_env[["chat_in_flight_since"]]
+    is_stale <- !inherits(since, "POSIXt") || as.numeric(difftime(Sys.time(), since, units = "secs")) > 180
+    if (!is_stale) {
+      return(list(ok = FALSE, error = "A chat request is already in progress. Click Stop to cancel it first."))
+    }
+    converser_env[["chat_in_flight"]] <- FALSE
   }
 
   inc_err <- isTRUE(body$inc_err)
@@ -688,14 +1028,15 @@ api_post_chat <- function(body) {
   force_whole_doc <- isTRUE(body$force_whole_doc)
   is_consult <- isTRUE(body$is_consult)
 
-  ctx <- get_safe_editor_context()
+  ctx <- get_safe_editor_context(force = TRUE)
   chat <- converser_env[["active_chat"]] %||% get_converser_chat(register_tools = TRUE)
   if (is.null(chat)) {
     return(list(ok = FALSE, error = "No OpenRouter API key configured yet. Click Settings in the top bar to enter your key and save your defaults."))
   }
 
-  has_sel <- has_active_selection()
-  chat$set_system_prompt(construct_system_prompt(context = ctx, mode = "sidebar", has_selection = has_sel, is_consult = is_consult))
+  has_sel <- has_active_selection(ctx)
+  sys_prompt <- construct_system_prompt(context = ctx, mode = "sidebar", has_selection = has_sel, is_consult = is_consult)
+  chat$set_system_prompt(sys_prompt)
   prune_chat_turn_payloads(chat)
   converser_env[["active_chat"]] <- chat
 
@@ -752,94 +1093,170 @@ api_post_chat <- function(body) {
     cache_context = TRUE
   )
 
-  resp_text <- tryCatch(
-    {
-      if (!is.null(plot_content_obj)) {
-        tryCatch(
-          chat$chat(plot_content_obj, turn_payload, echo = "none"),
-          error = function(vis_err) {
-            chat$chat(
-              paste0(
-                "[Note: The active model could not process raw image bytes (",
-                conditionMessage(vis_err),
-                "). Please respond based on the ggplot2/graphics code and environment objects below.]\n\n",
-                turn_payload
-              ),
-              echo = "none"
-            )
-          }
-        )
+  # Track active request ID so Stop/Clear can cancel cleanly without blocking or corrupting active_chat
+  req_id <- as.integer((converser_env[["chat_request_id"]] %||% 0L) + 1L)
+  converser_env[["chat_request_id"]] <- req_id
+  converser_env[["chat_in_flight"]] <- TRUE
+  converser_env[["chat_in_flight_since"]] <- Sys.time()
+
+  # Clone the R6 Chat object so an in-flight or cancelled async turn never mutates active_chat until it commits
+  work_chat <- tryCatch(chat$clone(), error = function(e) chat)
+
+  restore_cache_state <- function() {
+    converser_env[["cached_doc_hash"]] <- prev_doc_hash
+    converser_env[["cached_doc_path"]] <- prev_doc_path
+    converser_env[["cached_doc_lines"]] <- prev_doc_lines
+    converser_env[["cached_manifest_hash"]] <- prev_manifest_hash
+    converser_env[["cached_env_hashes"]] <- prev_env_hashes
+  }
+
+  is_req_cancelled <- function() {
+    !identical(converser_env[["chat_request_id"]], req_id) ||
+      identical(converser_env[["chat_cancelled_id"]], req_id)
+  }
+
+  release_in_flight <- function() {
+    if (identical(converser_env[["chat_request_id"]], req_id)) {
+      converser_env[["chat_in_flight"]] <- FALSE
+      converser_env[["chat_in_flight_since"]] <- NULL
+    }
+  }
+
+  finalize_response <- function(resp_text, final_chat, is_error = FALSE) {
+    entry_err <- snapshot_user_errmessage()
+    on.exit(record_internal_errmessage(entry_err), add = TRUE)
+
+    if (is_req_cancelled()) {
+      restore_cache_state()
+      release_in_flight()
+      return(list(ok = FALSE, cancelled = TRUE, error = "Stopped by user."))
+    }
+
+    release_in_flight()
+
+    if (isTRUE(is_error)) {
+      restore_cache_state()
+    } else if (!is.null(final_chat)) {
+      prune_chat_turn_payloads(final_chat, latest_clean_prompt = prompt_str)
+      converser_env[["active_chat"]] <- final_chat
+      converser_env[["last_call_chat"]] <- final_chat
+    }
+
+    clean_md <- sanitize_llm_output(resp_text, ext = "md", strip_fences = FALSE)
+    assistant_html <- commonmark::markdown_html(clean_md, extensions = TRUE)
+
+    cur_msgs <- converser_env[["chat_history_ui"]] %||% msgs
+    cur_msgs <- c(cur_msgs, list(list(role = "assistant", html = assistant_html, raw_md = clean_md)))
+    converser_env[["chat_history_ui"]] <- cur_msgs
+
+    sel_info <- detect_active_model_selection()
+    list(
+      ok = TRUE,
+      has_selection = sel_info$has_selection,
+      has_model = sel_info$has_model,
+      model_fn = sel_info$model_fn,
+      messages = cur_msgs
+    )
+  }
+
+  invoke_chat_async <- function(target_chat, payload, plot_obj = NULL) {
+    if (is.function(target_chat$chat_async)) {
+      if (!is.null(plot_obj)) {
+        target_chat$chat_async(plot_obj, payload, tool_mode = "sequential")
       } else {
-        chat$chat(turn_payload, echo = "none")
+        target_chat$chat_async(payload, tool_mode = "sequential")
       }
-    },
-    error = function(e) {
-      # First try stripping reasoning effort in case a non-reasoning model rejected it
-      tryCatch(
-        {
-          strip_reasoning_from_chat(chat)
-          chat$chat(turn_payload, echo = "none")
-        },
-        error = function(e_reason) {
-          tryCatch(
-            {
-              fallback_chat <- get_converser_chat(register_tools = FALSE)
-              strip_reasoning_from_chat(fallback_chat)
-              fallback_chat$set_system_prompt(construct_system_prompt(context = ctx, mode = "sidebar", has_selection = has_sel, is_consult = is_consult))
-              converser_clear_context_cache()
-              fresh_turn <- construct_turn(
-                user_prompt = prompt_str,
-                context = ctx,
-                include_env = TRUE,
-                include_error = inc_err,
-                force_whole_doc = force_whole_doc || is_consult,
-                is_consult = is_consult,
-                cache_context = TRUE
-              )
-              res_fb <- fallback_chat$chat(fresh_turn, echo = "none")
-              chat <<- fallback_chat
-              res_fb
-            },
-            error = function(e2) {
-              # Restore cache state if the turn failed completely
-              converser_env[["cached_doc_hash"]] <- prev_doc_hash
-              converser_env[["cached_doc_path"]] <- prev_doc_path
-              converser_env[["cached_doc_lines"]] <- prev_doc_lines
-              converser_env[["cached_manifest_hash"]] <- prev_manifest_hash
-              converser_env[["cached_env_hashes"]] <- prev_env_hashes
-              paste0("**Error communicating with LLM:** ", conditionMessage(e))
+    } else {
+      promises::promise(function(resolve, reject) {
+        tryCatch(
+          {
+            val <- if (!is.null(plot_obj)) {
+              target_chat$chat(plot_obj, payload, echo = "none")
+            } else {
+              target_chat$chat(payload, echo = "none")
             }
-          )
+            resolve(val)
+          },
+          error = function(e) reject(e)
+        )
+      })
+    }
+  }
+
+  initial_p <- tryCatch(
+    invoke_chat_async(work_chat, turn_payload, plot_obj = plot_content_obj),
+    error = function(e) promises::promise_reject(e)
+  )
+
+  promises::then(
+    initial_p,
+    onFulfilled = function(resp_text) {
+      finalize_response(resp_text, work_chat, is_error = FALSE)
+    },
+    onRejected = function(e) {
+      entry_err <- snapshot_user_errmessage()
+      on.exit(record_internal_errmessage(entry_err), add = TRUE)
+
+      if (is_req_cancelled()) {
+        restore_cache_state()
+        release_in_flight()
+        return(list(ok = FALSE, cancelled = TRUE, error = "Stopped by user."))
+      }
+
+      first_err_msg <- conditionMessage(e)
+      strategy <- classify_chat_retry_strategy(first_err_msg, has_plot = !is.null(plot_content_obj))
+
+      # Fail fast unless the error explicitly points to a recoverable vision/reasoning/tool parameter issue
+      if (is.null(strategy)) {
+        return(finalize_response(paste0("**Error communicating with LLM:** ", first_err_msg), NULL, is_error = TRUE))
+      }
+
+      # At most ONE targeted async retry (never synchronous, never triple-retry)
+      retry_chat <- NULL
+      retry_payload <- turn_payload
+      if (identical(strategy, "vision")) {
+        retry_chat <- tryCatch(chat$clone(), error = function(e2) chat)
+        retry_payload <- paste0(
+          "[Note: The active model could not process raw image bytes (",
+          first_err_msg,
+          "). Please respond based on the ggplot2/graphics code and environment objects below.]\n\n",
+          turn_payload
+        )
+      } else if (identical(strategy, "reasoning")) {
+        retry_chat <- tryCatch(chat$clone(), error = function(e2) chat)
+        strip_reasoning_from_chat(retry_chat)
+      } else {
+        retry_chat <- tryCatch(get_converser_chat(register_tools = FALSE), error = function(e2) NULL)
+        if (!is.null(retry_chat)) {
+          strip_reasoning_from_chat(retry_chat)
+          retry_chat$set_system_prompt(sys_prompt)
+        }
+      }
+
+      if (is.null(retry_chat)) {
+        return(finalize_response(paste0("**Error communicating with LLM:** ", first_err_msg), NULL, is_error = TRUE))
+      }
+
+      retry_p <- tryCatch(
+        invoke_chat_async(retry_chat, retry_payload, plot_obj = NULL),
+        error = function(e2) promises::promise_reject(e2)
+      )
+
+      promises::then(
+        retry_p,
+        onFulfilled = function(resp_text2) {
+          finalize_response(resp_text2, retry_chat, is_error = FALSE)
+        },
+        onRejected = function(e2) {
+          finalize_response(paste0("**Error communicating with LLM:** ", first_err_msg), NULL, is_error = TRUE)
         }
       )
     }
   )
-
-  if (!grepl("^\\*\\*Error communicating with LLM:\\*\\*", resp_text)) {
-    prune_chat_turn_payloads(chat, latest_clean_prompt = prompt_str)
-  }
-
-  converser_env[["active_chat"]] <- chat
-  converser_env[["last_call_chat"]] <- chat
-
-  clean_md <- sanitize_llm_output(resp_text, ext = "md", strip_fences = FALSE)
-  assistant_html <- commonmark::markdown_html(clean_md, extensions = TRUE)
-
-  msgs <- c(msgs, list(list(role = "assistant", html = assistant_html, raw_md = clean_md)))
-  converser_env[["chat_history_ui"]] <- msgs
-
-  sel_info <- detect_active_model_selection()
-  list(
-    ok = TRUE,
-    has_selection = sel_info$has_selection,
-    has_model = sel_info$has_model,
-    model_fn = sel_info$model_fn,
-    messages = msgs
-  )
 }
 
 api_post_diff <- function(body) {
-  ctx <- get_safe_editor_context()
+  ctx <- get_safe_editor_context(force = TRUE)
   sel_text <- if (!is.null(ctx)) {
     tryCatch(if (!is.null(ctx$selection) && length(ctx$selection) > 0L) ctx$selection[[1]]$text else rstudioapi::primary_selection(ctx)$text %||% "", error = function(e) "")
   } else ""
@@ -851,7 +1268,7 @@ api_post_diff <- function(body) {
   }
 
   diff_html <- as.character(render_code_diff_html(sel_text, proposed))
-  sel_info <- detect_active_model_selection()
+  sel_info <- detect_active_model_selection(ctx)
   list(
     ok = TRUE,
     has_selection = nzchar(sel_text),
@@ -868,7 +1285,7 @@ api_post_apply <- function(body) {
     return(list(ok = FALSE, error = "No code to apply."))
   }
 
-  ctx <- get_safe_editor_context()
+  ctx <- get_safe_editor_context(force = TRUE)
   if (is.null(ctx)) {
     return(list(ok = FALSE, error = "Please click inside an R script in the Source Editor first (or click 'Run in Console')."))
   }
@@ -914,6 +1331,7 @@ api_post_apply <- function(body) {
     msg <- "Inserted into script (Undo available)"
   }
 
+  converser_env[["last_editor_ctx"]] <- NULL
   sel_info <- detect_active_model_selection()
   list(
     ok = TRUE,
@@ -1168,6 +1586,83 @@ sidebar_single_page_html <- function() {
     border-radius: 50%; animation: spin 0.8s linear infinite; margin-right: 4px; vertical-align: -1px;
   }
   @keyframes spin { to { transform: rotate(360deg); } }
+
+  /* Update Notification Banner */
+  .rc-update-banner {
+    display: none;
+    background: #f0fdf4;
+    border: 1px solid #86efac;
+    border-radius: 6px;
+    padding: 5px 8px;
+    margin-top: 6px;
+    margin-bottom: 2px;
+    font-size: 11.5px;
+    color: #166534;
+    justify-content: space-between;
+    align-items: center;
+    gap: 8px;
+    flex-shrink: 0;
+  }
+  .rc-update-content {
+    display: flex;
+    align-items: center;
+    gap: 5px;
+    overflow: hidden;
+  }
+  .rc-update-text {
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  .rc-update-sub {
+    color: #15803d;
+    font-size: 10.5px;
+    margin-left: 3px;
+  }
+  .rc-update-actions {
+    display: flex;
+    align-items: center;
+    gap: 4px;
+    flex-shrink: 0;
+  }
+  .btn-xs {
+    font-size: 10.5px;
+    font-weight: 500;
+    padding: 2px 7px;
+    border-radius: 4px;
+    border: 1px solid #86efac;
+    background: #ffffff;
+    color: #166534;
+    cursor: pointer;
+    text-decoration: none;
+    line-height: 1.25;
+    transition: all 0.12s;
+  }
+  .btn-xs:hover {
+    background: #dcfce7;
+    border-color: #4ade80;
+  }
+  .rc-btn-run {
+    background: #166534 !important;
+    color: #ffffff !important;
+    border-color: #166534 !important;
+  }
+  .rc-btn-run:hover {
+    background: #14532d !important;
+    border-color: #14532d !important;
+  }
+  .rc-btn-dismiss {
+    border: none;
+    background: transparent;
+    color: #15803d;
+    font-size: 14px;
+    cursor: pointer;
+    padding: 0 4px;
+    line-height: 1;
+  }
+  .rc-btn-dismiss:hover {
+    color: #991b1b;
+  }
 </style>
 </head>
 <body>
@@ -1183,6 +1678,23 @@ sidebar_single_page_html <- function() {
     <button class="btn-icon" onclick="toggleSettings()" title="Configure OpenRouter key, model, ZDR, reasoning &amp; SKILL.md">Settings</button>
     <button class="btn-icon" onclick="undoLastEdit()" title="Undo last edit in script">Undo</button>
     <button class="btn-icon" onclick="resetChat()" title="Clear conversation">Clear</button>
+  </div>
+</div>
+
+<!-- UPDATE NOTIFICATION BANNER -->
+<div id="update_banner" class="rc-update-banner" style="display:none;">
+  <div class="rc-update-content">
+    <span>🎉</span>
+    <span class="rc-update-text">
+      <strong>Update:</strong> v<span id="update_ver_text"></span>
+      <span class="rc-update-sub">(current: v<span id="current_ver_text"></span>)</span>
+    </span>
+  </div>
+  <div class="rc-update-actions">
+    <button class="btn-xs" id="btn_copy_update" onclick="copyUpdateCommand()" title="Copy install command to clipboard">Copy Install</button>
+    <button class="btn-xs rc-btn-run" id="btn_run_update" onclick="runUpdateCommand()" title="Send install command directly to R Console">Run in Console</button>
+    <a id="update_repo_link" href="https://github.com/tironesr/ConverseR" target="_blank" class="btn-xs" style="text-decoration:none;" title="Open GitHub repo in browser">View</a>
+    <button class="rc-btn-dismiss" onclick="dismissUpdateBanner()" title="Dismiss this notice for this session">&times;</button>
   </div>
 </div>
 
@@ -1322,6 +1834,11 @@ sidebar_single_page_html <- function() {
         <label>Active SKILL.md &amp; Bundled Resources (appended to system prompt):</label>
         <textarea id="cfg_skill_text" rows="6" style="font-family:Consolas,monospace; font-size:11.5px;" placeholder="# Domain Skill &amp; Coding Conventions\nUpload a SKILL.md or .zip bundle (containing SKILL.md + reference/helper files), or write custom instructions here..."></textarea>
       </div>
+    </div>
+
+    <div style="font-size:11px; color:#64748b; margin-top:8px; padding-top:6px; border-top:1px dashed var(--border); display:flex; justify-content:space-between; align-items:center;">
+      <span>ConverseR v<span id="cfg_version_num">0.4.0</span></span>
+      <button class="btn-icon" style="font-size:11px; padding:2px 8px;" onclick="checkUpdateManual()" id="btn_check_update">Check for Updates</button>
     </div>
   </div>
 
@@ -1474,7 +1991,7 @@ let lastSelectionCheckMs = 0;
 async function refreshSelectionState() {
   if (isSending || isCheckingSelection || document.visibilityState === "hidden") return;
   const now = Date.now();
-  if (now - lastSelectionCheckMs < 800) return;
+  if (now - lastSelectionCheckMs < 1000) return;
   lastSelectionCheckMs = now;
   isCheckingSelection = true;
   try {
@@ -1489,9 +2006,11 @@ async function refreshSelectionState() {
   }
 }
 
-setInterval(refreshSelectionState, 1800);
-window.addEventListener("focus", refreshSelectionState);
-document.addEventListener("mouseenter", refreshSelectionState);
+// Event-driven selection updates: only update on user focus/interaction, never poll with setInterval
+window.addEventListener("focus", () => {
+  setTimeout(refreshSelectionState, 60);
+});
+document.addEventListener("focusin", refreshSelectionState);
 
 function renderMessages(messages, scrollBehavior = "smooth") {
   const box = document.getElementById("chat_box");
@@ -1612,7 +2131,6 @@ function enhanceCodeBlocks(autoOpenLastDiff = false) {
         </div>
       `;
     }
-    toolbar.addEventListener("mouseenter", refreshSelectionState);
 
     const diffDrawer = document.createElement("div");
     diffDrawer.className = "rc-inline-diff";
@@ -1978,6 +2496,7 @@ async function loadState() {
     if (data.settings) populateSettingsForm(data.settings);
     renderMessages(data.messages || [], "auto");
     fetchOpenRouterModels(false);
+    checkUpdate(false);
   } catch (e) {
     setStatus("Offline");
   }
@@ -1994,6 +2513,7 @@ function stopChat() {
     currentAbortController.abort();
     currentAbortController = null;
   }
+  fetch("/api/cancel_chat", { method: "POST" }).catch(() => {});
   const tempEl = document.getElementById("temp_thinking");
   if (tempEl) {
     tempEl.innerHTML = "<em style=\'color:#dc2626;\'>Stopped by user.</em>";
@@ -2051,6 +2571,8 @@ async function sendPromptInternal(promptText, incErr, incPlot, forceDoc = false,
       updateSelectionState(data.has_selection, data.has_model, data.model_fn);
       renderMessages(data.messages || []);
       setStatus("Ready");
+    } else if (data.cancelled) {
+      setStatus("Stopped");
     } else {
       const errMsg = data.error || "An error occurred while communicating with OpenRouter.";
       const tempEl = document.getElementById("temp_thinking");
@@ -2081,10 +2603,13 @@ async function sendPromptInternal(promptText, incErr, incPlot, forceDoc = false,
   }
 }
 
-function quickAction(type) {
+async function quickAction(type) {
   if (type === "error") {
     sendPromptInternal("Diagnose my last R error and provide the corrected R code.", true, false);
   } else if (type === "consult") {
+    if (!activeModelFn) {
+      await refreshSelectionState();
+    }
     const fnName = activeModelFn ? (activeModelFn + "()") : "the highlighted model";
     sendPromptInternal(
       "I have highlighted " + fnName + ". Please evaluate this model specification in the context of my entire script and data, walk through the key statistical tradeoffs and alternatives in clear non-jargony language, and suggest recommended improvements or diagnostic checks.",
@@ -2129,12 +2654,115 @@ function escapeHtml(s) {
   return s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
 }
 
-document.getElementById("prompt_input").addEventListener("keydown", function(e) {
-  if (e.key === "Enter" && !e.shiftKey) {
-    e.preventDefault();
-    sendChat();
+const promptInput = document.getElementById("prompt_input");
+if (promptInput) {
+  promptInput.addEventListener("keydown", function(e) {
+    if (e.key === "Enter" && !e.shiftKey) {
+      e.preventDefault();
+      sendChat();
+    }
+  });
+  promptInput.addEventListener("focus", refreshSelectionState);
+}
+
+const actionStrip = document.querySelector(".rc-action-strip");
+if (actionStrip) {
+  actionStrip.addEventListener("pointerdown", refreshSelectionState);
+}
+
+let latestUpdateInfo = null;
+
+async function checkUpdate(force = false) {
+  try {
+    const res = await fetch("/api/check_update", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ force: force })
+    });
+    const data = await res.json();
+    if (!data || !data.ok) return;
+
+    latestUpdateInfo = data;
+    const vEl = document.getElementById("cfg_version_num");
+    if (vEl && data.current_version) vEl.textContent = data.current_version;
+
+    if (data.update_available) {
+      const dismissed = sessionStorage.getItem("converser_dismissed_update");
+      if (dismissed !== data.latest_version || force) {
+        showUpdateBanner(data);
+      }
+    } else if (force) {
+      setStatus(`ConverseR is up to date (v${data.current_version})`);
+      const st = document.getElementById("settings_status");
+      if (st) {
+        st.textContent = `Up to date (v${data.current_version})`;
+        setTimeout(() => { if (st.textContent.startsWith("Up to date")) st.textContent = ""; }, 3000);
+      }
+    }
+  } catch (e) {
+    if (force) setStatus("Could not check for updates (offline or unreachable)");
   }
-});
+}
+
+function showUpdateBanner(data) {
+  const banner = document.getElementById("update_banner");
+  if (!banner) return;
+  document.getElementById("update_ver_text").textContent = data.latest_version;
+  document.getElementById("current_ver_text").textContent = data.current_version;
+  const link = document.getElementById("update_repo_link");
+  if (link && data.repo_url) link.href = data.repo_url;
+  banner.style.display = "flex";
+}
+
+function dismissUpdateBanner() {
+  const banner = document.getElementById("update_banner");
+  if (banner) banner.style.display = "none";
+  if (latestUpdateInfo && latestUpdateInfo.latest_version) {
+    sessionStorage.setItem("converser_dismissed_update", latestUpdateInfo.latest_version);
+  }
+}
+
+async function copyUpdateCommand() {
+  const cmd = (latestUpdateInfo && latestUpdateInfo.install_cmd) || "remotes::install_github(\"tironesr/ConverseR\")";
+  try {
+    await navigator.clipboard.writeText(cmd);
+    const btn = document.getElementById("btn_copy_update");
+    if (btn) {
+      const orig = btn.textContent;
+      btn.textContent = "Copied!";
+      setTimeout(() => { btn.textContent = orig; }, 1800);
+    }
+    setStatus("Copied to clipboard: " + cmd);
+  } catch (e) {
+    setStatus("Install with: " + cmd);
+  }
+}
+
+async function runUpdateCommand() {
+  const cmd = (latestUpdateInfo && latestUpdateInfo.install_cmd) || "remotes::install_github(\"tironesr/ConverseR\")";
+  dismissUpdateBanner();
+  setStatus("Sending install command to R Console...");
+  try {
+    await fetch("/api/console", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ code: cmd, execute: true })
+    });
+  } catch (e) {}
+}
+
+async function checkUpdateManual() {
+  const btn = document.getElementById("btn_check_update");
+  if (btn) {
+    btn.disabled = true;
+    btn.textContent = "Checking...";
+  }
+  await checkUpdate(true);
+  if (btn) {
+    btn.disabled = false;
+    btn.textContent = "Check for Updates";
+  }
+}
 
 loadState();
 </script>
