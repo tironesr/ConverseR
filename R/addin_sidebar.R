@@ -2734,7 +2734,7 @@ function dismissUpdateBanner() {
 }
 
 async function copyUpdateCommand() {
-  const cmd = (latestUpdateInfo && latestUpdateInfo.install_cmd) || "remotes::install_github(\"tironesr/ConverseR\")";
+  const cmd = (latestUpdateInfo && latestUpdateInfo.install_cmd) || `remotes::install_github("tironesr/ConverseR")`;
   try {
     await navigator.clipboard.writeText(cmd);
     const btn = document.getElementById("btn_copy_update");
@@ -2750,7 +2750,7 @@ async function copyUpdateCommand() {
 }
 
 async function runUpdateCommand() {
-  const cmd = (latestUpdateInfo && latestUpdateInfo.install_cmd) || "remotes::install_github(\"tironesr/ConverseR\")";
+  const cmd = (latestUpdateInfo && latestUpdateInfo.install_cmd) || `remotes::install_github("tironesr/ConverseR")`;
   dismissUpdateBanner();
   setStatus("Sending install command to R Console...");
   try {

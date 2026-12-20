@@ -1262,4 +1262,25 @@ test_that("converser_check_update_async runs non-blocking via promises on cache 
   expect_true(nzchar(parsed$current_version))
 })
 
+test_that("sidebar_single_page_html emits syntactically valid JavaScript", {
+  html <- ConverseR:::sidebar_single_page_html()
+  m <- regexpr("(?s)<script>(.*)</script>", html, perl = TRUE)
+  expect_true(m != -1L)
+  script_block <- regmatches(html, m)
+  js_code <- sub("(?s)^<script>(.*)</script>$", "\\1", script_block, perl = TRUE)
+
+  # Guard specifically against unescaped nested quotes in install_cmd fallback
+  expect_false(grepl('"remotes::install_github("', js_code, fixed = TRUE))
+
+  node_bin <- Sys.which("node")
+  if (nzchar(node_bin)) {
+    tmp_js <- tempfile(fileext = ".js")
+    on.exit(unlink(tmp_js), add = TRUE)
+    writeLines(js_code, tmp_js, useBytes = TRUE)
+    status <- system2(node_bin, c("--check", tmp_js), stdout = TRUE, stderr = TRUE)
+    exit_code <- attr(status, "status") %||% 0L
+    expect_identical(as.integer(exit_code), 0L, info = paste(status, collapse = "\n"))
+  }
+})
+
 
