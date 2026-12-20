@@ -311,16 +311,38 @@ test_that("open_nonblocking_diff_review and api_post_chat isolate auto_open_diff
   last_turn <- ui_history[[length(ui_history)]]
   expect_true(isTRUE(last_turn$auto_open_diff))
 
-  # 2. Simulate subsequent preview diff clears the older turn's auto_open_diff
+  # 2. Simulate subsequent preview diff clears the older turn's auto_open_diff and increments preview_nonce
+  nonce_before <- ConverseR:::converser_env[["preview_nonce"]] %||% 0L
   ConverseR:::open_nonblocking_diff_review(
     original = "y <- 10",
     proposed = "y <- 20",
     interface = "replace",
     prompt = "Change 10 to 20"
   )
+  nonce_after <- ConverseR:::converser_env[["preview_nonce"]] %||% 0L
+  expect_gt(nonce_after, nonce_before)
   ui_history2 <- ConverseR:::converser_env[["chat_history_ui"]]
   expect_null(ui_history2[[2]]$auto_open_diff)
   expect_true(isTRUE(ui_history2[[length(ui_history2)]]$auto_open_diff))
+
+  # 2b. First /api/state call delivers auto_open_diff = TRUE on the newest turn (one-shot)
+  state1 <- ConverseR:::api_get_state()
+  n1 <- length(state1$messages)
+  expect_true(isTRUE(state1$messages[[n1]]$auto_open_diff))
+  expect_null(state1$messages[[2]]$auto_open_diff)
+
+  # 2c. Second /api/state call has consumed auto_open_diff so reloads never re-open old diffs
+  state2 <- ConverseR:::api_get_state()
+  expect_null(state2$messages[[length(state2$messages)]]$auto_open_diff)
+
+  # 2d. Cache-busting ?preview= query string still serves 200 OK sidebar HTML
+  res_preview_html <- ConverseR:::handle_sidebar_http_request(list(
+    PATH_INFO = "/",
+    QUERY_STRING = paste0("?preview=", nonce_after),
+    REQUEST_METHOD = "GET"
+  ))
+  expect_identical(res_preview_html$status, 200L)
+  expect_true(grepl("ConverseR", res_preview_html$body, fixed = TRUE))
 
   # 3. Simulate asking a question in sidebar via api_post_chat clears all legacy auto_open_diff flags
   on.exit(ConverseR:::api_post_cancel_chat(), add = TRUE)

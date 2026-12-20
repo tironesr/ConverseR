@@ -818,11 +818,22 @@ api_get_state <- function() {
 
   model_short <- sub("^[^/]+/", "", model_name)
   msgs <- converser_env[["chat_history_ui"]] %||% list()
-  # Clear any legacy auto_open_diff flags on historical turns so future turns never re-trigger diff auto-opening
-  msgs <- lapply(msgs, function(m) {
-    m$auto_open_diff <- NULL
-    m
-  })
+  # Preserve a pending one-shot auto_open_diff flag ONLY on the newest assistant turn
+  # (from converser_inline() with Preview Difference first), clear it on all older turns,
+  # and consume it from stored state so subsequent reloads/turns never re-open an old diff.
+  n_msgs <- length(msgs)
+  if (n_msgs > 0L) {
+    last_auto_open <- identical(msgs[[n_msgs]]$role, "assistant") && isTRUE(msgs[[n_msgs]]$auto_open_diff)
+    cleaned_msgs <- lapply(msgs, function(m) {
+      m$auto_open_diff <- NULL
+      m
+    })
+    converser_env[["chat_history_ui"]] <- cleaned_msgs
+    msgs <- cleaned_msgs
+    if (isTRUE(last_auto_open)) {
+      msgs[[n_msgs]]$auto_open_diff <- TRUE
+    }
+  }
 
   sel_info <- detect_active_model_selection()
 

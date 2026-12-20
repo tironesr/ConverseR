@@ -311,14 +311,18 @@ open_nonblocking_diff_review <- function(original, proposed, interface = "replac
   converser_env[["chat_history_ui"]] <- msgs
 
   url <- ensure_nonblocking_server()
+  preview_nonce <- as.integer((converser_env[["preview_nonce"]] %||% 0L) + 1L)
+  converser_env[["preview_nonce"]] <- preview_nonce
+  preview_url <- paste0(url, "?preview=", preview_nonce)
+
   if (rstudioapi::isAvailable() && rstudioapi::hasFun("viewer")) {
-    rstudioapi::viewer(url)
+    rstudioapi::viewer(preview_url)
     install_viewer_guard(url)
     cli_inform(c(
       "v" = "ConverseR: Opened Preview Difference in the Viewer pane.",
       "i" = "Review the red/green diff and click 'Replace', 'Insert', or 'Run in Console' when ready."
     ))
   } else {
-    utils::browseURL(url)
+    utils::browseURL(preview_url)
   }
 }
